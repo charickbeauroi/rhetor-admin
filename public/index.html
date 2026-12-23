@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="fr">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="robots" content="noindex, nofollow" />
+    <meta name="theme-color" content="#2f2b55" />
+    <title>Rhetor — Espace admin</title>
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/admin.css" />
+  </head>
+  <body>
+    <header class="top">
+      <div class="brand">
+        <span class="mark">R</span>
+        <div>
+          <div class="title">Rhetor</div>
+          <div class="sub">Espace admin</div>
+        </div>
+      </div>
+      <div id="me" class="me" hidden>
+        <img id="me-photo" alt="" referrerpolicy="no-referrer" />
+        <span id="me-name"></span>
+        <button id="logout" class="btn ghost small">Se déconnecter</button>
+      </div>
+    </header>
+
+    <main id="app">
+      <section id="login" class="panel center" hidden>
+        <h1>Espace admin</h1>
+        <p class="muted">Connecte-toi avec ton compte Google d’administrateur.</p>
+        <div id="gbtn" class="gbtn"></div>
+        <p id="login-error" class="error" hidden></p>
+      </section>
+
+      <section id="denied" class="panel center" hidden>
+        <h1>Accès refusé</h1>
+        <p class="muted">Ce compte n’est pas administrateur de Rhetor.</p>
+        <button id="denied-out" class="btn">Changer de compte</button>
+      </section>
+
+      <section id="main" hidden>
+        <nav class="tabs" role="tablist">
+          <button role="tab" data-tab="acces" aria-selected="true">Accès</button>
+          <button role="tab" data-tab="series" aria-selected="false">Séries de cartes</button>
+        </nav>
+
+        <!-- ───────── Accès ───────── -->
+        <div id="tab-acces" class="tab">
+          <div class="panel">
+            <div class="row between wrap">
+              <div>
+                <h2>Inscrits</h2>
+                <p class="muted small" id="users-summary">Chargement…</p>
+              </div>
+              <div class="row wrap">
+                <input id="users-search" class="input" type="search" placeholder="Rechercher un nom, un e-mail…" />
+                <select id="users-filter" class="input">
+                  <option value="all">Tous</option>
+                  <option value="pending">En attente</option>
+                  <option value="active">Activés</option>
+                </select>
+                <button id="users-reload" class="btn ghost">Actualiser</button>
+              </div>
+            </div>
+            <p class="muted small">
+              Une personne apparaît ici après sa première connexion à l’une des apps. Un seul accès
+              ouvre Rhetor I, II et III.
+            </p>
+            <div id="users" class="list"></div>
+          </div>
+        </div>
+
+        <!-- ───────── Séries ───────── -->
+        <div id="tab-series" class="tab" hidden>
+          <div class="panel">
+            <div class="row wrap">
+              <span class="label">App</span>
+              <div class="seg" id="app-seg">
+                <button data-app="r1" aria-pressed="true">Rhetor I</button>
+                <button data-app="r2" aria-pressed="false">Rhetor II</button>
+                <button data-app="r3" aria-pressed="false">Rhetor III</button>
+              </div>
+            </div>
+            <p class="muted small" id="period-info"></p>
+          </div>
+
+          <div class="panel">
+            <h2>Nouvelle série</h2>
+            <p class="muted small">
+              Prépare tes cartes dans l’app (avec l’IA si tu veux), range-les dans un dossier, puis
+              choisis ce dossier ici. Tes cartes doivent être synchronisées avec ton compte.
+            </p>
+            <div class="grid2">
+              <label>
+                <span class="label">Dossier de ta collection</span>
+                <select id="folder" class="input"><option>Chargement…</option></select>
+              </label>
+              <label>
+                <span class="label">Titre de la série</span>
+                <input id="series-title" class="input" maxlength="80" placeholder="ex. Série du lundi" />
+              </label>
+              <label>
+                <span class="label">Publication</span>
+                <input id="series-date" class="input" type="datetime-local" />
+              </label>
+              <div>
+                <span class="label">Raccourcis</span>
+                <div class="row wrap">
+                  <button class="btn ghost small" data-when="now">Maintenant</button>
+                  <button class="btn ghost small" data-when="1">Lundi 8 h</button>
+                  <button class="btn ghost small" data-when="4">Jeudi 8 h</button>
+                </div>
+              </div>
+            </div>
+            <div class="row between">
+              <span class="label" id="cards-count">Cartes</span>
+              <span class="row">
+                <button class="btn ghost small" id="check-10">10 premières</button>
+                <button class="btn ghost small" id="check-all">Toutes</button>
+                <button class="btn ghost small" id="check-none">Aucune</button>
+              </span>
+            </div>
+            <div id="cards" class="list cards"></div>
+            <div class="row end">
+              <button id="send" class="btn primary">Envoyer la série</button>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="row between">
+              <h2>Séries envoyées</h2>
+              <button id="series-reload" class="btn ghost small">Actualiser</button>
+            </div>
+            <div id="series" class="list"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+    <script type="module" src="/admin.js"></script>
+  </body>
+</html>
