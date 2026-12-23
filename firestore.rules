@@ -1,0 +1,64 @@
+rules_version = '2';
+// Compte Rhetor commun aux trois apps (Rhetor I, II et III).
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+    function verified() {
+      return signedIn() && request.auth.token.email_verified == true;
+    }
+    function myEmail() {
+      return request.auth.token.email.lower();
+    }
+    // Propriétaire : tous les droits.
+    function isOwner() {
+      return verified() && myEmail() in ['isidorehf@gmail.com'];
+    }
+    function teamPath() {
+      return /databases/$(database)/documents/team/$(myEmail());
+    }
+    // Membre de l'équipe (ajouté dans l'espace admin).
+    function isTeam() {
+      return verified() && exists(teamPath());
+    }
+    // Droit d'équipe : 'series', 'access', 'stats' ou 'team'.
+    function can(p) {
+      return isOwner() || (isTeam() && get(teamPath()).data.get('perms', {}).get(p, false) == true);
+    }
+    function isActive() {
+      return isOwner() || isTeam() || (signedIn()
+        && exists(/databases/$(database)/documents/access/$(request.auth.uid))
+        && get(/databases/$(database)/documents/access/$(request.auth.uid)).data.active == true);
+    }
+    function isSelf(uid) {
+      return signedIn() && request.auth.uid == uid;
+    }
+
+    // Fiche de chaque compte (nom, e-mail, dernières visites, résumé d'utilisation).
+    match /users/{uid} {
+      allow read: if isSelf(uid) || can('access') || can('stats');
+      allow write: if isSelf(uid);
+    }
+    // Données de chaque app : chacun chez soi ; l'équipe « statistiques » peut lire.
+    match /users/{uid}/{collection}/{doc} {
+      allow read: if isSelf(uid) || can('stats');
+      allow write: if isSelf(uid);
+    }
+    // Accès (un seul pour les trois apps).
+    match /access/{uid} {
+      allow read: if isSelf(uid) || can('access') || can('stats');
+      allow write: if can('access');
+    }
+    // Séries de cartes envoyées par l'équipe.
+    match /series/{id} {
+      allow read: if isActive() || can('series');
+      allow write: if can('series');
+    }
+    // Équipe : droits à cocher, gérés par ceux qui ont le droit « équipe ».
+    match /team/{mail} {
+      allow read: if can('team') || (verified() && myEmail() == mail);
+      allow write: if can('team');
+    }
+  }
+}
