@@ -29,7 +29,10 @@ service cloud.firestore {
     function isActive() {
       return isOwner() || isTeam() || (signedIn()
         && exists(/databases/$(database)/documents/access/$(request.auth.uid))
-        && get(/databases/$(database)/documents/access/$(request.auth.uid)).data.active == true);
+        && get(/databases/$(database)/documents/access/$(request.auth.uid)).data.active == true
+        // Accès payé pour un an : au-delà, retour à la version gratuite.
+        && (!('until' in get(/databases/$(database)/documents/access/$(request.auth.uid)).data)
+            || get(/databases/$(database)/documents/access/$(request.auth.uid)).data.until > request.time));
     }
     function isSelf(uid) {
       return signedIn() && request.auth.uid == uid;
