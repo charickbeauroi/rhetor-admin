@@ -208,6 +208,8 @@ async function ensureSchema(db) {
       `CREATE TABLE IF NOT EXISTS awards (day TEXT NOT NULL, scope TEXT NOT NULL, uid TEXT NOT NULL, rank INTEGER NOT NULL, PRIMARY KEY (day, scope, uid))`,
       `CREATE INDEX IF NOT EXISTS awards_uid ON awards (uid)`,
       `CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)`,
+      `CREATE TABLE IF NOT EXISTS push_subs (endpoint TEXT PRIMARY KEY, uid TEXT NOT NULL, app TEXT NOT NULL, minute INTEGER NOT NULL, last_day TEXT, created_at INTEGER)`,
+      `CREATE INDEX IF NOT EXISTS push_minute ON push_subs (minute)`,
       `CREATE TABLE IF NOT EXISTS reports (day TEXT NOT NULL, app TEXT NOT NULL, idx INTEGER NOT NULL, uid TEXT NOT NULL, note TEXT, created_at INTEGER, PRIMARY KEY (day, app, idx, uid))`,
     ].map((s) => db.prepare(s)),
   );
@@ -587,6 +589,88 @@ async function freeUsedOn(db, uid, app, day) {
 
 const nextWeekInMs = (day) => dayStart(addDays(periodRange('week', day)[1], 1)) - Date.now();
 
+// ─── Notifications (Web Push sans contenu : le téléphone choisit le message) ─
+
+const b64url = (buf) =>
+  btoa(String.fromCharCode(...new Uint8Array(buf)))
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/, '');
+
+/** Clés VAPID du serveur : créées une fois, gardées dans la base. */
+async function vapidKeys(db) {
+  const row = await db.prepare(`SELECT v FROM meta WHERE k='vapid'`).first();
+  if (row?.v) return JSON.parse(row.v);
+  const pair = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, [
+    'sign',
+    'verify',
+  ]);
+  const keys = {
+    priv: await crypto.subtle.exportKey('jwk', pair.privateKey),
+    pub: b64url(await crypto.subtle.exportKey('raw', pair.publicKey)),
+  };
+  await db.prepare(`INSERT OR IGNORE INTO meta (k, v) VALUES ('vapid', ?)`).bind(JSON.stringify(keys)).run();
+  return JSON.parse((await db.prepare(`SELECT v FROM meta WHERE k='vapid'`).first()).v);
+}
+
+async function vapidHeader(keys, endpoint) {
+  const enc = (o) => b64url(new TextEncoder().encode(JSON.stringify(o)));
+  const unsigned = `${enc({ typ: 'JWT', alg: 'ES256' })}.${enc({
+    aud: new URL(endpoint).origin,
+    exp: Math.floor(Date.now() / 1000) + 12 * 3600,
+    sub: 'mailto:isidorehf@gmail.com',
+  })}`;
+  const key = await crypto.subtle.importKey('jwk', keys.priv, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
+  const sig = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key, new TextEncoder().encode(unsigned));
+  return `vapid t=${unsigned}.${b64url(sig)}, k=${keys.pub}`;
+}
+
+/** Envoie les rappels dont l'heure est arrivée (appelé régulièrement, sans effet en double). */
+async function pushTick(env) {
+  const db = env.DB;
+  const now = new Date();
+  const minute = now.getUTCHours() * 60 + now.getUTCMinutes();
+  const today = now.toISOString().slice(0, 10);
+  // Fenêtre de 45 minutes : un passage manqué est rattrapé au suivant.
+  const from = minute - 45;
+  const rows = await db
+    .prepare(
+      `SELECT endpoint, minute FROM push_subs WHERE (last_day IS NULL OR last_day <> ?)
+         AND ((minute BETWEEN ? AND ?) OR (? < 0 AND minute >= ?)) LIMIT 200`,
+    )
+    .bind(today, Math.max(0, from), minute, from, 1440 + from)
+    .all();
+  if (!rows.results.length) return 0;
+  const keys = await vapidKeys(db);
+  let sent = 0;
+  for (const r of rows.results) {
+    try {
+      const res = await fetch(r.endpoint, {
+        method: 'POST',
+        headers: { TTL: '43200', Urgency: 'normal', Authorization: await vapidHeader(keys, r.endpoint) },
+      });
+      if (res.status === 404 || res.status === 410)
+        await db.prepare(`DELETE FROM push_subs WHERE endpoint=?`).bind(r.endpoint).run();
+      else {
+        await db.prepare(`UPDATE push_subs SET last_day=? WHERE endpoint=?`).bind(today, r.endpoint).run();
+        if (res.ok) sent += 1;
+      }
+    } catch {
+      /* réessayé au prochain passage */
+    }
+  }
+  return sent;
+}
+
+/** Passage régulier déclenché par le trafic (au plus toutes les 10 minutes). */
+async function maybeTick(ctx) {
+  const db = ctx.env.DB;
+  const last = Number((await db.prepare(`SELECT v FROM meta WHERE k='push_tick'`).first())?.v ?? 0);
+  if (Date.now() - last < 10 * 60_000) return;
+  await db.prepare(`INSERT OR REPLACE INTO meta (k, v) VALUES ('push_tick', ?)`).bind(String(Date.now())).run();
+  ctx.waitUntil(pushTick(ctx.env).catch(() => 0));
+}
+
 // ─── Routes ─────────────────────────────────────────────────────────────────
 
 async function body(request) {
@@ -619,6 +703,31 @@ async function playerOf(db, uid) {
 }
 
 const routes = {
+  /** Rappel quotidien : abonner cet appareil (heure locale convertie en minute UTC). */
+  'POST push/subscribe': async (ctx, user, request) => {
+    const b = await body(request);
+    const app = appOf(b.app);
+    const endpoint = String(b.endpoint ?? '');
+    const minute = Number(b.minute);
+    if (!/^https:\/\//.test(endpoint) || endpoint.length > 1000)
+      throw new HttpError(400, 'Abonnement invalide.');
+    if (!Number.isInteger(minute) || minute < 0 || minute >= 1440)
+      throw new HttpError(400, 'Heure invalide.');
+    await ctx.env.DB.prepare(
+      `INSERT INTO push_subs (endpoint, uid, app, minute, created_at) VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(endpoint) DO UPDATE SET uid=excluded.uid, app=excluded.app, minute=excluded.minute`,
+    )
+      .bind(endpoint, user.uid, app, minute, Date.now())
+      .run();
+    return { ok: true };
+  },
+
+  'POST push/unsubscribe': async (ctx, user, request) => {
+    const endpoint = String((await body(request)).endpoint ?? '');
+    await ctx.env.DB.prepare(`DELETE FROM push_subs WHERE endpoint=? AND uid=?`).bind(endpoint, user.uid).run();
+    return { ok: true };
+  },
+
   /** Mon nom de joueur, l'état de mes examens du jour et le compte à rebours. */
   'GET me': async (ctx, user) => {
     const db = ctx.env.DB;
@@ -1027,8 +1136,12 @@ export async function onRequest(ctx) {
     if (!ctx.env.DB) throw new HttpError(503, 'Le concours n’est pas encore installé (base D1).');
     const path = Array.isArray(params.path) ? params.path.join('/') : String(params.path ?? '');
     const handler = routes[`${request.method} ${path}`];
-    if (!handler) throw new HttpError(404, 'Introuvable.');
+    if (!handler && path !== 'push/key' && path !== 'push/tick') throw new HttpError(404, 'Introuvable.');
     await ensureSchema(ctx.env.DB);
+    if (path === 'push/key')
+      return json(request, { key: (await vapidKeys(ctx.env.DB)).pub });
+    if (path === 'push/tick') return json(request, { sent: await pushTick(ctx.env) });
+    ctx.waitUntil(maybeTick(ctx).catch(() => undefined));
     const user = await authenticate(request);
     return json(request, await handler(ctx, user, request));
   } catch (e) {

@@ -1,0 +1,11 @@
+name: Rappels quotidiens
+# Envoie les notifications dont l'heure est arrivée (le serveur évite les doublons).
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+jobs:
+  tick:
+    runs-on: ubuntu-latest
+    steps:
+      - run: curl -fsS -X POST https://rhetor-admin.pages.dev/api/contest/push/tick || true
