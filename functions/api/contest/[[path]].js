@@ -160,18 +160,29 @@ async function firestoreDoc(token, path) {
 
 /** Compte activé (payant) ? Un compte gratuit joue une fois par semaine et par app. */
 async function isActive(token, user) {
-  if (user.verified && OWNERS.includes(user.email)) return true;
+  if (user.verified && OWNERS.includes(user.email)) {
+    user.editor = true;
+    return true;
+  }
   const hit = accessCache.get(user.uid);
-  if (hit && hit.until > Date.now()) return hit.active;
+  if (hit && hit.until > Date.now()) {
+    user.editor = hit.editor;
+    return hit.active;
+  }
   const [acc, team] = await Promise.all([
     firestoreDoc(token, `access/${user.uid}`),
     user.email ? firestoreDoc(token, `team/${encodeURIComponent(user.email)}`) : null,
   ]);
   const end = acc?.fields?.until?.timestampValue;
+  user.editor = !!team && team?.fields?.perms?.mapValue?.fields?.series?.booleanValue === true;
   const active =
     !!team ||
     (acc?.fields?.active?.booleanValue === true && (!end || Date.parse(end) > Date.now()));
-  accessCache.set(user.uid, { active, until: Date.now() + (active ? 30 : 2) * 60_000 });
+  accessCache.set(user.uid, {
+    active,
+    editor: user.editor,
+    until: Date.now() + (active ? 30 : 2) * 60_000,
+  });
   return active;
 }
 
@@ -197,8 +208,15 @@ async function ensureSchema(db) {
       `CREATE TABLE IF NOT EXISTS awards (day TEXT NOT NULL, scope TEXT NOT NULL, uid TEXT NOT NULL, rank INTEGER NOT NULL, PRIMARY KEY (day, scope, uid))`,
       `CREATE INDEX IF NOT EXISTS awards_uid ON awards (uid)`,
       `CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)`,
+      `CREATE TABLE IF NOT EXISTS reports (day TEXT NOT NULL, app TEXT NOT NULL, idx INTEGER NOT NULL, uid TEXT NOT NULL, note TEXT, created_at INTEGER, PRIMARY KEY (day, app, idx, uid))`,
     ].map((s) => db.prepare(s)),
   );
+  // Colonne ajoutée après coup : qui a écrit l'examen (ia | equipe).
+  try {
+    await db.prepare(`ALTER TABLE exams ADD COLUMN source TEXT DEFAULT 'ia'`).run();
+  } catch {
+    /* déjà là */
+  }
   schemaReady = true;
 }
 
@@ -360,7 +378,48 @@ async function examOf(ctx, day, app) {
   return { status: 'preparing' };
 }
 
+/** Lance la préparation de l'examen d'un jour à venir s'il n'existe pas (sans attendre). */
+async function prepareAhead(ctx, day, app) {
+  const ins = await ctx.env.DB.prepare(
+    `INSERT OR IGNORE INTO exams (day, app, status, created_at) VALUES (?, ?, 'generating', ?)`,
+  )
+    .bind(day, app, Date.now())
+    .run();
+  if (ins.meta.changes === 1) ctx.waitUntil(generateExam(ctx.env, day, app));
+}
+
 // ─── Points ─────────────────────────────────────────────────────────────────
+
+/** Valide un examen écrit par l'équipe (même forme que celui de l'IA). */
+function cleanTeamExam(list) {
+  if (!Array.isArray(list) || list.length !== COUNT)
+    throw new HttpError(400, `Il faut exactement ${COUNT} questions.`);
+  return list.map((it, i) => {
+    const q = String(it?.q ?? '').trim();
+    const choices = Array.isArray(it?.choices) ? it.choices.map((c) => String(c ?? '').trim()) : [];
+    const answer = Number(it?.answer);
+    if (!q) throw new HttpError(400, `Question ${i + 1} : l'énoncé est vide.`);
+    if (choices.length !== 4 || choices.some((c) => !c))
+      throw new HttpError(400, `Question ${i + 1} : il faut 4 choix remplis.`);
+    if (new Set(choices.map((c) => c.toLowerCase())).size !== 4)
+      throw new HttpError(400, `Question ${i + 1} : les 4 choix doivent être différents.`);
+    if (!Number.isInteger(answer) || answer < 0 || answer > 3)
+      throw new HttpError(400, `Question ${i + 1} : indique la bonne réponse.`);
+    return { q, choices, answer, why: String(it?.why ?? '').trim().slice(0, 300) };
+  });
+}
+
+function requireEditor(user) {
+  if (!user.editor) throw new HttpError(403, 'Réservé à l’équipe (droit « séries »).');
+}
+
+async function attemptsCount(db, day, app) {
+  const r = await db
+    .prepare(`SELECT COUNT(*) AS n FROM attempts WHERE day=? AND app=?`)
+    .bind(day, app)
+    .first();
+  return r?.n ?? 0;
+}
 
 const pointsFor = (ok, ms) =>
   ok ? BASE_POINTS + Math.round(SPEED_POINTS * Math.max(0, 1 - ms / TIME_MS)) : 0;
@@ -403,6 +462,7 @@ function summary(att, questions) {
           answer: q.answer,
           why: q.why,
           chosen: answers[i]?.c ?? null,
+          canceled: q.canceled || undefined,
         }))
       : undefined,
   };
@@ -581,6 +641,7 @@ const routes = {
       nextDayInMs: dayStart(addDays(day, 1)) - Date.now(),
       player: player ? { name: player.name } : null,
       premium: user.active,
+      editor: !!user.editor,
       // Version gratuite : jour déjà utilisé cette semaine (par app) et fin de la semaine.
       freeUsed: user.active ? null : free,
       nextWeekInMs: nextWeekInMs(day),
@@ -608,6 +669,7 @@ const routes = {
     const app = appOf(new URL(request.url).searchParams.get('app'));
     const day = dayKey();
     const exam = await examOf(ctx, day, app);
+    if (exam.status === 'ready') await prepareAhead(ctx, addDays(day, 1), app);
     const att = await ctx.env.DB.prepare(
       `SELECT * FROM attempts WHERE day=? AND app=? AND uid=?`,
     )
@@ -710,7 +772,7 @@ const routes = {
     const q = exam.questions[index];
     const ms = Math.min(TIME_MS, Math.max(0, now - s.q_at));
     const valid = Number.isInteger(choice) && choice >= 0 && choice <= 3;
-    const ok = valid && choice === q.answer;
+    const ok = valid && choice === q.answer && !q.canceled;
     const p = pointsFor(ok, ms);
     s.answers[index] = { c: valid ? choice : null, ok, ms, p };
     s.duration += ms;
@@ -779,6 +841,127 @@ const routes = {
       top: rows.slice(0, 100).map(strip),
       me: me ? strip(me) : null,
     };
+  },
+
+  /** Signaler une question de l'examen du jour (après l'avoir jouée). */
+  'POST report': async (ctx, user, request) => {
+    const b = await body(request);
+    const app = appOf(b.app);
+    const idx = Number(b.index);
+    const day = dayKey();
+    if (!Number.isInteger(idx) || idx < 0 || idx >= COUNT) throw new HttpError(400, 'Question inconnue.');
+    const att = await ctx.env.DB.prepare(`SELECT cur, submitted_at FROM attempts WHERE day=? AND app=? AND uid=?`)
+      .bind(day, app, user.uid)
+      .first();
+    if (!att || (att.submitted_at == null && att.cur <= idx))
+      throw new HttpError(409, 'Tu pourras signaler cette question après y avoir répondu.');
+    await ctx.env.DB.prepare(
+      `INSERT OR REPLACE INTO reports (day, app, idx, uid, note, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+    )
+      .bind(day, app, idx, user.uid, String(b.note ?? '').trim().slice(0, 500), Date.now())
+      .run();
+    return { ok: true };
+  },
+
+  /** Équipe : examens d'une période (avec les réponses), signalements et participants. */
+  'GET admin/exams': async (ctx, user, request) => {
+    requireEditor(user);
+    const p = new URL(request.url).searchParams;
+    const app = appOf(p.get('app'));
+    const today = dayKey();
+    const from = /^\d{4}-\d{2}-\d{2}$/.test(p.get('from') ?? '') ? p.get('from') : addDays(today, -7);
+    const to = /^\d{4}-\d{2}-\d{2}$/.test(p.get('to') ?? '') ? p.get('to') : addDays(today, 14);
+    const db = ctx.env.DB;
+    const [exams, counts, reports] = await Promise.all([
+      db.prepare(`SELECT day, status, data, error, source FROM exams WHERE app=? AND day BETWEEN ? AND ?`).bind(app, from, to).all(),
+      db.prepare(`SELECT day, COUNT(*) AS n FROM attempts WHERE app=? AND day BETWEEN ? AND ? GROUP BY day`).bind(app, from, to).all(),
+      db.prepare(`SELECT day, idx, note, created_at FROM reports WHERE app=? AND day BETWEEN ? AND ? ORDER BY created_at DESC`).bind(app, from, to).all(),
+    ]);
+    const n = Object.fromEntries(counts.results.map((c) => [c.day, c.n]));
+    return {
+      today,
+      exams: exams.results.map((e) => ({
+        day: e.day,
+        status: e.status,
+        source: e.source ?? 'ia',
+        error: e.status === 'failed' ? e.error : undefined,
+        questions: e.data ? JSON.parse(e.data) : null,
+        players: n[e.day] ?? 0,
+      })),
+      reports: reports.results,
+    };
+  },
+
+  /** Équipe : écrire ou remplacer l'examen d'un jour (pas encore commencé par quelqu'un). */
+  'POST admin/exam': async (ctx, user, request) => {
+    requireEditor(user);
+    const b = await body(request);
+    const app = appOf(b.app);
+    const day = String(b.day ?? '');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || day < dayKey())
+      throw new HttpError(400, 'Choisis aujourd’hui ou un jour à venir.');
+    if (await attemptsCount(ctx.env.DB, day, app))
+      throw new HttpError(409, 'Des joueurs ont déjà commencé cet examen : on ne peut plus le changer (annule plutôt une question).');
+    const questions = cleanTeamExam(b.questions);
+    await ctx.env.DB.prepare(
+      `INSERT INTO exams (day, app, status, data, source, created_at) VALUES (?, ?, 'ready', ?, 'equipe', ?)
+       ON CONFLICT(day, app) DO UPDATE SET status='ready', data=excluded.data, source='equipe', error=NULL, created_at=excluded.created_at`,
+    )
+      .bind(day, app, JSON.stringify(questions), Date.now())
+      .run();
+    return { ok: true };
+  },
+
+  /** Équipe : rendre un jour à l'IA (supprime l'examen ; l'IA le refait) ou le régénérer. */
+  'POST admin/auto': async (ctx, user, request) => {
+    requireEditor(user);
+    const b = await body(request);
+    const app = appOf(b.app);
+    const day = String(b.day ?? '');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || day < dayKey())
+      throw new HttpError(400, 'Choisis aujourd’hui ou un jour à venir.');
+    if (await attemptsCount(ctx.env.DB, day, app))
+      throw new HttpError(409, 'Des joueurs ont déjà commencé cet examen.');
+    await ctx.env.DB.prepare(`DELETE FROM exams WHERE day=? AND app=?`).bind(day, app).run();
+    await prepareAhead(ctx, day, app);
+    return { ok: true };
+  },
+
+  /** Équipe : annuler une question (points retirés à tous pour cette question). */
+  'POST admin/cancel': async (ctx, user, request) => {
+    requireEditor(user);
+    const b = await body(request);
+    const app = appOf(b.app);
+    const day = String(b.day ?? '');
+    const idx = Number(b.index);
+    const db = ctx.env.DB;
+    const row = await db.prepare(`SELECT data FROM exams WHERE day=? AND app=?`).bind(day, app).first();
+    if (!row?.data) throw new HttpError(404, 'Examen introuvable.');
+    const questions = JSON.parse(row.data);
+    if (!questions[idx]) throw new HttpError(400, 'Question inconnue.');
+    if (questions[idx].canceled) return { ok: true };
+    questions[idx].canceled = true;
+    const atts = await db.prepare(`SELECT uid, answers FROM attempts WHERE day=? AND app=?`).bind(day, app).all();
+    const stmts = [db.prepare(`UPDATE exams SET data=? WHERE day=? AND app=?`).bind(JSON.stringify(questions), day, app)];
+    for (const a of atts.results) {
+      const answers = JSON.parse(a.answers || '[]');
+      if (answers[idx]) answers[idx] = { ...answers[idx], ok: false, p: 0, canceled: true };
+      const correct = answers.filter((x) => x?.ok).length;
+      const score = answers.reduce((t, x) => t + (x?.p ?? 0), 0);
+      stmts.push(
+        db.prepare(`UPDATE attempts SET answers=?, correct=?, score=? WHERE day=? AND app=? AND uid=?`)
+          .bind(JSON.stringify(answers), correct, score, day, app, a.uid),
+      );
+    }
+    // Places déjà gravées pour ce jour : on les refera.
+    stmts.push(db.prepare(`DELETE FROM awards WHERE day=?`).bind(day));
+    stmts.push(
+      db.prepare(`UPDATE meta SET v=? WHERE k='awarded_through' AND v >= ?`).bind(addDays(day, -1), day),
+    );
+    await db.batch(stmts);
+    for (const scope of [app, 'all'])
+      ctx.waitUntil(caches.default.delete(new Request(`https://cache.rhetor/rank/${scope}/${day}/${day}`)));
+    return { ok: true, players: atts.results.length };
   },
 
   /** Mes distinctions : 1res places, podiums, top 10, titres, historique. */
