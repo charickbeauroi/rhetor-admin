@@ -211,6 +211,10 @@ async function ensureSchema(db) {
       `CREATE TABLE IF NOT EXISTS push_subs (endpoint TEXT PRIMARY KEY, uid TEXT NOT NULL, app TEXT NOT NULL, minute INTEGER NOT NULL, last_day TEXT, created_at INTEGER)`,
       `CREATE INDEX IF NOT EXISTS push_minute ON push_subs (minute)`,
       `CREATE TABLE IF NOT EXISTS ai_usage (uid TEXT NOT NULL, day TEXT NOT NULL, n INTEGER DEFAULT 0, heavy INTEGER DEFAULT 0, PRIMARY KEY (uid, day))`,
+      `CREATE TABLE IF NOT EXISTS trials (uid TEXT PRIMARY KEY, created_at INTEGER)`,
+      `CREATE TABLE IF NOT EXISTS payments (id TEXT PRIMARY KEY, uid TEXT NOT NULL, amount INTEGER, mode TEXT, until INTEGER, created_at INTEGER)`,
+      `CREATE TABLE IF NOT EXISTS referral_codes (code TEXT PRIMARY KEY, uid TEXT UNIQUE NOT NULL)`,
+      `CREATE TABLE IF NOT EXISTS referrals (referee TEXT PRIMARY KEY, referrer TEXT NOT NULL, created_at INTEGER, rewarded INTEGER DEFAULT 0)`,
       `CREATE TABLE IF NOT EXISTS reports (day TEXT NOT NULL, app TEXT NOT NULL, idx INTEGER NOT NULL, uid TEXT NOT NULL, note TEXT, created_at INTEGER, PRIMARY KEY (day, app, idx, uid))`,
     ].map((s) => db.prepare(s)),
   );
@@ -795,6 +799,117 @@ async function aiGemini(ctx, user, request, model) {
   throw last;
 }
 
+// ─── Écriture des accès dans Firebase (compte de service de l'équipe) ───────
+
+const DAY_MS = 86_400_000;
+const PRICE_FCFA = 6000;
+let saToken = null;
+let saTokenUntil = 0;
+
+function pemBytes(pem) {
+  const b64 = pem.replace(/-----[^-]+-----/g, '').replace(/\s+/g, '');
+  return Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+}
+
+async function adminToken(env) {
+  if (saToken && Date.now() < saTokenUntil) return saToken;
+  let sa;
+  try {
+    sa = JSON.parse(env.FIREBASE_SA ?? '');
+  } catch {
+    throw new HttpError(503, 'Activation automatique pas encore configurée.', { notConfigured: true });
+  }
+  const now = Math.floor(Date.now() / 1000);
+  const enc = (o) => b64url(new TextEncoder().encode(JSON.stringify(o)));
+  const unsigned = `${enc({ alg: 'RS256', typ: 'JWT' })}.${enc({
+    iss: sa.client_email,
+    scope: 'https://www.googleapis.com/auth/datastore',
+    aud: 'https://oauth2.googleapis.com/token',
+    iat: now,
+    exp: now + 3600,
+  })}`;
+  const key = await crypto.subtle.importKey('pkcs8', pemBytes(sa.private_key), { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['sign']);
+  const sig = await crypto.subtle.sign('RSASSA-PKCS1-v1_5', key, new TextEncoder().encode(unsigned));
+  const res = await fetch('https://oauth2.googleapis.com/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: `grant_type=${encodeURIComponent('urn:ietf:params:oauth:grant-type:jwt-bearer')}&assertion=${unsigned}.${b64url(sig)}`,
+  });
+  if (!res.ok) throw new HttpError(503, 'Activation automatique indisponible (compte de service).');
+  saToken = (await res.json()).access_token;
+  saTokenUntil = Date.now() + 50 * 60_000;
+  return saToken;
+}
+
+const ACCESS_URL = (uid) =>
+  `https://firestore.googleapis.com/v1/projects/${PROJECT}/databases/(default)/documents/access/${uid}`;
+
+async function readAccess(env, uid) {
+  const res = await fetch(ACCESS_URL(uid), { headers: { Authorization: `Bearer ${await adminToken(env)}` } });
+  if (res.status === 404) return null;
+  if (!res.ok) throw new HttpError(503, 'Lecture de l’accès impossible.');
+  const f = (await res.json()).fields ?? {};
+  const until = f.until?.timestampValue ? Date.parse(f.until.timestampValue) : undefined;
+  return {
+    active: f.active?.booleanValue === true && (until ?? Infinity) > Date.now(),
+    until,
+    trial: f.trial?.booleanValue === true,
+  };
+}
+
+/** Écrit l'accès (fusion des champs donnés). */
+async function writeAccess(env, uid, fields) {
+  const doc = {};
+  for (const [k, v] of Object.entries(fields)) {
+    if (typeof v === 'boolean') doc[k] = { booleanValue: v };
+    else if (k === 'until' || k === 'updatedAt') doc[k] = { timestampValue: new Date(v).toISOString() };
+    else doc[k] = { stringValue: String(v) };
+  }
+  const mask = Object.keys(doc).map((k) => `updateMask.fieldPaths=${k}`).join('&');
+  const res = await fetch(`${ACCESS_URL(uid)}?${mask}`, {
+    method: 'PATCH',
+    headers: { Authorization: `Bearer ${await adminToken(env)}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ fields: doc }),
+  });
+  if (!res.ok) throw new HttpError(503, 'Activation impossible pour le moment.');
+  accessCache.delete(uid);
+}
+
+/** Prolonge l'accès de `days` jours (à partir de la fin actuelle si elle est à venir). */
+async function extendAccess(env, uid, days, extra = {}) {
+  const cur = await readAccess(env, uid);
+  const base = cur?.active && cur.until ? Math.max(Date.now(), cur.until) : Date.now();
+  const until = base + days * DAY_MS;
+  await writeAccess(env, uid, { active: true, until, updatedAt: Date.now(), ...extra });
+  return until;
+}
+
+async function referralCode(db, uid) {
+  const row = await db.prepare(`SELECT code FROM referral_codes WHERE uid=?`).bind(uid).first();
+  if (row) return row.code;
+  const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(uid)));
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  for (let n = 6; n <= 10; n++) {
+    let code = '';
+    for (let i = 0; i < n; i++) code += alphabet[hash[i] % alphabet.length];
+    const ins = await db.prepare(`INSERT OR IGNORE INTO referral_codes (code, uid) VALUES (?, ?)`).bind(code, uid).run();
+    if (ins.meta.changes === 1) return code;
+  }
+  throw new HttpError(500, 'Code de parrainage impossible.');
+}
+
+/** Premier paiement d'un filleul : un mois offert au filleul et au parrain. */
+async function rewardReferral(env, uid) {
+  const db = env.DB;
+  const ref = await db.prepare(`SELECT referrer FROM referrals WHERE referee=? AND rewarded=0`).bind(uid).first();
+  if (!ref) return false;
+  const upd = await db.prepare(`UPDATE referrals SET rewarded=1 WHERE referee=? AND rewarded=0`).bind(uid).run();
+  if (upd.meta.changes !== 1) return false;
+  await extendAccess(env, uid, 30);
+  await extendAccess(env, ref.referrer, 30, { trial: false });
+  return true;
+}
+
 // ─── Routes ─────────────────────────────────────────────────────────────────
 
 async function body(request) {
@@ -849,6 +964,83 @@ const routes = {
   'POST push/unsubscribe': async (ctx, user, request) => {
     const endpoint = String((await body(request)).endpoint ?? '');
     await ctx.env.DB.prepare(`DELETE FROM push_subs WHERE endpoint=? AND uid=?`).bind(endpoint, user.uid).run();
+    return { ok: true };
+  },
+
+  /** Essai de 7 jours, une seule fois par compte, à la première connexion. */
+  'POST trial/start': async (ctx, user) => {
+    const db = ctx.env.DB;
+    if (await db.prepare(`SELECT 1 FROM trials WHERE uid=?`).bind(user.uid).first())
+      return { ok: false, used: true };
+    const cur = await readAccess(ctx.env, user.uid);
+    if (cur && (cur.active || cur.until)) {
+      await db.prepare(`INSERT OR IGNORE INTO trials (uid, created_at) VALUES (?, ?)`).bind(user.uid, Date.now()).run();
+      return { ok: false, used: true };
+    }
+    const ins = await db.prepare(`INSERT OR IGNORE INTO trials (uid, created_at) VALUES (?, ?)`).bind(user.uid, Date.now()).run();
+    if (ins.meta.changes !== 1) return { ok: false, used: true };
+    const until = Date.now() + 7 * DAY_MS;
+    await writeAccess(ctx.env, user.uid, {
+      active: true,
+      until,
+      trial: true,
+      email: user.email,
+      name: user.name,
+      updatedAt: Date.now(),
+    });
+    return { ok: true, until };
+  },
+
+  /** Payer l'accès (1 an). En bêta (par défaut), l'activation est offerte. */
+  'POST pay/start': async (ctx, user) => {
+    const mode = ctx.env.PAYMENT_MODE || 'beta';
+    if (mode !== 'beta')
+      throw new HttpError(501, 'Le paiement Mobile Money arrive bientôt : écris-nous sur WhatsApp en attendant.');
+    const until = await extendAccess(ctx.env, user.uid, 365, {
+      trial: false,
+      beta: true,
+      email: user.email,
+      name: user.name,
+    });
+    const id = crypto.randomUUID();
+    await ctx.env.DB.prepare(
+      `INSERT INTO payments (id, uid, amount, mode, until, created_at) VALUES (?, ?, ?, 'beta', ?, ?)`,
+    )
+      .bind(id, user.uid, 0, until, Date.now())
+      .run();
+    const rewarded = await rewardReferral(ctx.env, user.uid).catch(() => false);
+    return {
+      ok: true,
+      mode,
+      until: rewarded ? (await readAccess(ctx.env, user.uid))?.until ?? until : until,
+      receipt: { id, amount: 0, price: PRICE_FCFA, date: Date.now() },
+      referralBonus: rewarded,
+    };
+  },
+
+  /** Mon code de parrainage et mes filleuls. */
+  'GET referral/me': async (ctx, user) => {
+    const db = ctx.env.DB;
+    const code = await referralCode(db, user.uid);
+    const counts = await db
+      .prepare(`SELECT COUNT(*) AS n, COALESCE(SUM(rewarded), 0) AS paid FROM referrals WHERE referrer=?`)
+      .bind(user.uid)
+      .first();
+    return { code, invited: counts?.n ?? 0, rewarded: counts?.paid ?? 0 };
+  },
+
+  /** Rattacher ce compte à un parrain (avant son premier paiement). */
+  'POST referral/claim': async (ctx, user, request) => {
+    const code = String((await body(request)).code ?? '').trim().toUpperCase();
+    const db = ctx.env.DB;
+    const owner = await db.prepare(`SELECT uid FROM referral_codes WHERE code=?`).bind(code).first();
+    if (!owner) throw new HttpError(404, 'Code de parrainage inconnu.');
+    if (owner.uid === user.uid) throw new HttpError(400, 'C’est ton propre code.');
+    if (await db.prepare(`SELECT 1 FROM payments WHERE uid=? LIMIT 1`).bind(user.uid).first())
+      return { ok: false, reason: 'already-paid' };
+    await db.prepare(`INSERT OR IGNORE INTO referrals (referee, referrer, created_at) VALUES (?, ?, ?)`)
+      .bind(user.uid, owner.uid, Date.now())
+      .run();
     return { ok: true };
   },
 
