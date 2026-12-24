@@ -1,0 +1,820 @@
+// Concours mondial Rhetor (Cloudflare Pages Function, servie sur /api/contest/*).
+//
+// - Un examen par jour et par app (r1, r2, r3), le même pour tout le monde, créé par l'IA
+//   au premier passage de la journée (heure du Bénin) puis gardé dans la base D1.
+// - Les bonnes réponses ne quittent jamais le serveur avant que la question soit répondue :
+//   les questions sont données une à une, avec un temps limité mesuré ici.
+// - Classements : par app ou « Rhetor » (les trois apps), sur le jour, la semaine, le mois
+//   ou depuis toujours. Les places du jour (1er, podium, top 10) sont gravées après minuit.
+//
+// Liaisons Cloudflare nécessaires : base D1 « DB » ; secret GEMINI_KEYS (une ou plusieurs
+// clés Gemini séparées par des virgules) ; facultatif : GEMINI_MODEL.
+
+const PROJECT = 'rhetor-iii';
+const OWNERS = ['isidorehf@gmail.com'];
+const APPS = ['r1', 'r2', 'r3'];
+const SCOPES = [...APPS, 'all'];
+const ORIGINS = [
+  'https://rhetor-1.pages.dev',
+  'https://rhetor-2.pages.dev',
+  'https://rhetor-3.pages.dev',
+  'https://rhetor.pages.dev',
+  'https://rhetor-admin.pages.dev',
+];
+const COUNT = 10; // questions par examen
+const TIME_MS = 20_000; // temps par question
+const GRACE_MS = 2_500; // marge pour le réseau
+const REVEAL_MS = 1_600; // pause pour montrer la correction avant la question suivante
+const BASE_POINTS = 100;
+const SPEED_POINTS = 30;
+const TZ_MS = 3_600_000; // Bénin : UTC+1, sans heure d'été
+
+// ─── Utilitaires ────────────────────────────────────────────────────────────
+
+const pad = (n) => String(n).padStart(2, '0');
+function dayKey(t = Date.now()) {
+  const d = new Date(t + TZ_MS);
+  return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
+}
+const dayStart = (key) => Date.parse(`${key}T00:00:00Z`) - TZ_MS;
+const addDays = (key, n) => dayKey(dayStart(key) + n * 86_400_000 + 3_600_000);
+
+/** Premier et dernier jour d'une période contenant `key`. */
+function periodRange(period, key) {
+  if (period === 'day') return [key, key];
+  if (period === 'week') {
+    const dow = (new Date(`${key}T12:00:00Z`).getUTCDay() + 6) % 7; // lundi = 0
+    const from = addDays(key, -dow);
+    return [from, addDays(from, 6)];
+  }
+  if (period === 'month') return [`${key.slice(0, 7)}-01`, `${key.slice(0, 7)}-31`];
+  return ['0000-00-00', '9999-99-99'];
+}
+
+class HttpError extends Error {
+  constructor(status, message, extra) {
+    super(message);
+    this.status = status;
+    this.extra = extra;
+  }
+}
+
+function corsHeaders(request) {
+  const origin = request.headers.get('Origin') ?? '';
+  const ok = ORIGINS.includes(origin) || /^http:\/\/localhost:\d+$/.test(origin);
+  return {
+    'Access-Control-Allow-Origin': ok ? origin : ORIGINS[0],
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Headers': 'Authorization, Content-Type',
+    'Access-Control-Max-Age': '86400',
+    Vary: 'Origin',
+  };
+}
+
+function json(request, data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      ...corsHeaders(request),
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+    },
+  });
+}
+
+// ─── Vérification du compte (jeton Firebase) ────────────────────────────────
+
+let jwks = null;
+let jwksUntil = 0;
+async function googleKeys() {
+  if (jwks && Date.now() < jwksUntil) return jwks;
+  const r = await fetch(
+    'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com',
+  );
+  if (!r.ok) throw new HttpError(503, 'Vérification du compte impossible pour le moment.');
+  const age = /max-age=(\d+)/.exec(r.headers.get('Cache-Control') ?? '')?.[1];
+  jwks = (await r.json()).keys;
+  jwksUntil = Date.now() + Math.min(Number(age ?? 3600), 21_600) * 1000;
+  return jwks;
+}
+
+function b64urlBytes(s) {
+  const b = atob(s.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((s.length + 3) % 4));
+  return Uint8Array.from(b, (c) => c.charCodeAt(0));
+}
+
+async function verifyToken(token) {
+  const parts = token.split('.');
+  if (parts.length !== 3) throw new HttpError(401, 'Connexion requise.');
+  let header, payload;
+  try {
+    header = JSON.parse(new TextDecoder().decode(b64urlBytes(parts[0])));
+    payload = JSON.parse(new TextDecoder().decode(b64urlBytes(parts[1])));
+  } catch {
+    throw new HttpError(401, 'Connexion requise.');
+  }
+  const now = Date.now() / 1000;
+  if (
+    header.alg !== 'RS256' ||
+    payload.aud !== PROJECT ||
+    payload.iss !== `https://securetoken.google.com/${PROJECT}` ||
+    !payload.sub ||
+    payload.exp < now - 30 ||
+    payload.iat > now + 300
+  )
+    throw new HttpError(401, 'Session expirée : reconnecte-toi.');
+  const jwk = (await googleKeys()).find((k) => k.kid === header.kid);
+  if (!jwk) throw new HttpError(401, 'Session expirée : reconnecte-toi.');
+  const key = await crypto.subtle.importKey(
+    'jwk',
+    jwk,
+    { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+    false,
+    ['verify'],
+  );
+  const ok = await crypto.subtle.verify(
+    'RSASSA-PKCS1-v1_5',
+    key,
+    b64urlBytes(parts[2]),
+    new TextEncoder().encode(`${parts[0]}.${parts[1]}`),
+  );
+  if (!ok) throw new HttpError(401, 'Connexion requise.');
+  return {
+    uid: payload.sub,
+    email: (payload.email ?? '').toLowerCase(),
+    verified: payload.email_verified === true,
+    name: typeof payload.name === 'string' ? payload.name : '',
+  };
+}
+
+const accessCache = new Map();
+async function firestoreDoc(token, path) {
+  const r = await fetch(
+    `https://firestore.googleapis.com/v1/projects/${PROJECT}/databases/(default)/documents/${path}`,
+    { headers: { Authorization: `Bearer ${token}` } },
+  );
+  if (r.status === 404 || r.status === 403) return null;
+  if (!r.ok) throw new HttpError(503, 'Vérification de l’accès impossible pour le moment.');
+  return r.json();
+}
+
+/** L'accès Rhetor doit être activé (même règle que dans les apps). */
+async function requireActive(token, user) {
+  if (user.verified && OWNERS.includes(user.email)) return;
+  const hit = accessCache.get(user.uid);
+  if (hit && hit.until > Date.now()) {
+    if (hit.active) return;
+    throw new HttpError(403, 'Ton accès Rhetor n’est pas encore activé.');
+  }
+  const [acc, team] = await Promise.all([
+    firestoreDoc(token, `access/${user.uid}`),
+    user.email ? firestoreDoc(token, `team/${encodeURIComponent(user.email)}`) : null,
+  ]);
+  const active = !!team || acc?.fields?.active?.booleanValue === true;
+  accessCache.set(user.uid, { active, until: Date.now() + (active ? 30 : 2) * 60_000 });
+  if (!active) throw new HttpError(403, 'Ton accès Rhetor n’est pas encore activé.');
+}
+
+async function authenticate(request) {
+  const token = /^Bearer\s+(.+)$/.exec(request.headers.get('Authorization') ?? '')?.[1];
+  if (!token) throw new HttpError(401, 'Connexion requise.');
+  const user = await verifyToken(token);
+  await requireActive(token, user);
+  return user;
+}
+
+// ─── Base de données ────────────────────────────────────────────────────────
+
+let schemaReady = false;
+async function ensureSchema(db) {
+  if (schemaReady) return;
+  await db.batch(
+    [
+      `CREATE TABLE IF NOT EXISTS players (uid TEXT PRIMARY KEY, name TEXT NOT NULL, created_at INTEGER, updated_at INTEGER)`,
+      `CREATE TABLE IF NOT EXISTS exams (day TEXT NOT NULL, app TEXT NOT NULL, status TEXT NOT NULL, data TEXT, error TEXT, created_at INTEGER, PRIMARY KEY (day, app))`,
+      `CREATE TABLE IF NOT EXISTS attempts (day TEXT NOT NULL, app TEXT NOT NULL, uid TEXT NOT NULL, started_at INTEGER, q_at INTEGER, cur INTEGER DEFAULT 0, answers TEXT DEFAULT '[]', correct INTEGER DEFAULT 0, score INTEGER DEFAULT 0, duration INTEGER DEFAULT 0, submitted_at INTEGER, PRIMARY KEY (day, app, uid))`,
+      `CREATE INDEX IF NOT EXISTS attempts_uid ON attempts (uid, day)`,
+      `CREATE TABLE IF NOT EXISTS awards (day TEXT NOT NULL, scope TEXT NOT NULL, uid TEXT NOT NULL, rank INTEGER NOT NULL, PRIMARY KEY (day, scope, uid))`,
+      `CREATE INDEX IF NOT EXISTS awards_uid ON awards (uid)`,
+      `CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)`,
+    ].map((s) => db.prepare(s)),
+  );
+  schemaReady = true;
+}
+
+// ─── Création de l'examen par l'IA ──────────────────────────────────────────
+
+const THEMES = {
+  r1: `Rhetor I enrichit le vocabulaire français : mots rares ou soutenus, groupes de mots, expressions idiomatiques, synonymes et contraires.
+Varie les types de questions : « Que signifie … ? », « Quel mot correspond à cette définition ? », « Quel est un synonyme de … ? », « Quel est le contraire de … ? », « Complétez la phrase : … ____ … ».`,
+  r2: `Rhetor II apprend à remplacer les mots passe-partout (faire, dire, chose, mettre, avoir, très, beaucoup…) par le mot juste, et à éviter les pièges du français (pléonasmes, anglicismes, mauvais accords, confusions de mots, tournures fautives).
+Varie les types de questions : « Quel verbe remplace le mieux “faire” dans : … ? », « Quelle phrase est correcte ? », « Quel est le pléonasme ? », « Par quoi remplacer l'anglicisme … ? », « Quelle formulation est la plus précise ? ».`,
+  r3: `Rhetor III aide à mieux parler en public : citations célèbres et leurs auteurs, belles tournures, anecdotes culturelles, figures de style, et techniques de prise de parole (capter l'attention, structurer, conclure, gérer le trac, répondre à une objection).
+Varie les types de questions : « Qui a dit : … ? » (uniquement des citations très célèbres et attribuées avec certitude), « Complétez la citation : … », « Quelle figure de style est utilisée dans : … ? », « Dans cette situation, quelle technique est la plus efficace ? ».`,
+};
+
+function examPrompt(app, day) {
+  return `Tu prépares l'examen du jour (${day}) d'un concours mondial en français pour l'application ${THEMES[app]}
+
+Écris exactement ${COUNT} questions à choix multiples, de difficulté progressive (les 3 premières accessibles, les 3 dernières exigeantes), toutes différentes par leur thème.
+Règles strictes :
+- Chaque question a 4 choix courts (au plus 12 mots chacun), une seule réponse indiscutablement juste, et trois mauvaises réponses plausibles du même registre et de longueur proche.
+- La question tient en 30 mots au plus : on dispose de 20 secondes pour répondre.
+- Zéro erreur de fait, d'orthographe ou d'attribution. En cas de doute sur un fait, choisis une autre question.
+- Une explication d'une phrase (25 mots au plus) dit pourquoi la bonne réponse est juste.
+- Pas de question sur l'actualité, la politique, la religion ou des personnes vivantes controversées.
+
+Réponds uniquement avec ce JSON :
+{"questions":[{"q":"…","choices":["…","…","…","…"],"answer":0,"why":"…"}]}
+où "answer" est l'indice (0 à 3) de la bonne réponse dans "choices".`;
+}
+
+function cleanExam(raw) {
+  const text = String(raw)
+    .replace(/^\s*```(?:json)?/i, '')
+    .replace(/```\s*$/, '')
+    .trim();
+  const data = JSON.parse(text);
+  const list = Array.isArray(data?.questions) ? data.questions : [];
+  const out = [];
+  const seen = new Set();
+  for (const it of list) {
+    const q = typeof it?.q === 'string' ? it.q.trim() : '';
+    const choices = Array.isArray(it?.choices)
+      ? it.choices.map((c) => String(c ?? '').trim()).filter(Boolean)
+      : [];
+    const answer = Number(it?.answer);
+    if (!q || q.length > 400 || seen.has(q.toLowerCase())) continue;
+    if (choices.length !== 4 || new Set(choices.map((c) => c.toLowerCase())).size !== 4) continue;
+    if (!Number.isInteger(answer) || answer < 0 || answer > 3) continue;
+    if (choices.some((c) => c.length > 160)) continue;
+    seen.add(q.toLowerCase());
+    // On mélange nous-mêmes les choix : la bonne réponse n'est jamais toujours au même endroit.
+    const order = [0, 1, 2, 3].sort(() => Math.random() - 0.5);
+    out.push({
+      q,
+      choices: order.map((i) => choices[i]),
+      answer: order.indexOf(answer),
+      why: typeof it?.why === 'string' ? it.why.trim().slice(0, 300) : '',
+    });
+    if (out.length === COUNT) break;
+  }
+  if (out.length < COUNT) throw new Error(`Examen incomplet (${out.length}/${COUNT})`);
+  return out;
+}
+
+async function askGemini(env, prompt) {
+  const keys = String(env.GEMINI_KEYS ?? env.GEMINI_KEY ?? '')
+    .split(/[\s,;]+/)
+    .filter(Boolean);
+  if (!keys.length) throw new Error('Aucune clé Gemini configurée (GEMINI_KEYS).');
+  const models = [env.GEMINI_MODEL || 'gemini-3.6-flash', 'gemini-3.5-flash-lite'];
+  let last = 'échec';
+  for (const model of [...new Set(models)]) {
+    for (const key of keys.sort(() => Math.random() - 0.5)) {
+      try {
+        const r = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+            body: JSON.stringify({
+              contents: [{ role: 'user', parts: [{ text: prompt }] }],
+              generationConfig: {
+                responseMimeType: 'application/json',
+                maxOutputTokens: 12_000,
+                thinkingConfig: { thinkingLevel: 'low' },
+              },
+            }),
+            signal: AbortSignal.timeout(24_000),
+          },
+        );
+        if (!r.ok) {
+          last = `${model} ${r.status}`;
+          continue;
+        }
+        const data = await r.json();
+        const text =
+          data.candidates?.[0]?.content?.parts
+            ?.filter((p) => !p.thought)
+            .map((p) => p.text ?? '')
+            .join('') ?? '';
+        return cleanExam(text);
+      } catch (e) {
+        last = `${model} ${e?.message ?? e}`;
+      }
+    }
+  }
+  throw new Error(last);
+}
+
+async function generateExam(env, day, app) {
+  const db = env.DB;
+  try {
+    const questions = await askGemini(env, examPrompt(app, day));
+    await db
+      .prepare(`UPDATE exams SET status='ready', data=?, error=NULL WHERE day=? AND app=?`)
+      .bind(JSON.stringify(questions), day, app)
+      .run();
+  } catch (e) {
+    await db
+      .prepare(`UPDATE exams SET status='failed', error=?, created_at=? WHERE day=? AND app=?`)
+      .bind(String(e?.message ?? e).slice(0, 300), Date.now(), day, app)
+      .run();
+  }
+}
+
+/** Examen du jour : le lance en arrière-plan s'il n'existe pas encore. */
+async function examOf(ctx, day, app) {
+  const db = ctx.env.DB;
+  const now = Date.now();
+  let row = await db.prepare(`SELECT * FROM exams WHERE day=? AND app=?`).bind(day, app).first();
+  if (!row) {
+    const ins = await db
+      .prepare(
+        `INSERT OR IGNORE INTO exams (day, app, status, created_at) VALUES (?, ?, 'generating', ?)`,
+      )
+      .bind(day, app, now)
+      .run();
+    if (ins.meta.changes === 1) ctx.waitUntil(generateExam(ctx.env, day, app));
+    return { status: 'preparing' };
+  }
+  const stale =
+    (row.status === 'generating' && now - row.created_at > 45_000) ||
+    (row.status === 'failed' && now - row.created_at > 60_000);
+  if (stale) {
+    const upd = await db
+      .prepare(
+        `UPDATE exams SET status='generating', created_at=? WHERE day=? AND app=? AND created_at=?`,
+      )
+      .bind(now, day, app, row.created_at)
+      .run();
+    if (upd.meta.changes === 1) ctx.waitUntil(generateExam(ctx.env, day, app));
+    return { status: 'preparing' };
+  }
+  if (row.status === 'ready') return { status: 'ready', questions: JSON.parse(row.data) };
+  return { status: 'preparing' };
+}
+
+// ─── Points ─────────────────────────────────────────────────────────────────
+
+const pointsFor = (ok, ms) =>
+  ok ? BASE_POINTS + Math.round(SPEED_POINTS * Math.max(0, 1 - ms / TIME_MS)) : 0;
+
+/** Question à montrer (sans la réponse). */
+const publicQuestion = (questions, i) => ({
+  index: i,
+  q: questions[i].q,
+  choices: questions[i].choices,
+});
+
+/**
+ * Fait avancer une tentative dont le temps de la question en cours est écoulé
+ * (appli fermée, réseau coupé…) : chaque question non répondue compte comme ratée.
+ */
+function catchUp(att, now) {
+  const answers = JSON.parse(att.answers || '[]');
+  let { cur, q_at, duration } = att;
+  while (cur < COUNT && now > q_at + TIME_MS + GRACE_MS) {
+    answers[cur] = { c: null, ok: false, ms: TIME_MS, p: 0 };
+    duration += TIME_MS;
+    q_at += TIME_MS + REVEAL_MS;
+    cur += 1;
+  }
+  return { answers, cur, q_at, duration };
+}
+
+function summary(att, questions) {
+  const answers = JSON.parse(att.answers || '[]');
+  return {
+    done: att.submitted_at != null,
+    correct: att.correct,
+    total: COUNT,
+    score: att.score,
+    duration: att.duration,
+    review: att.submitted_at
+      ? questions.map((q, i) => ({
+          q: q.q,
+          choices: q.choices,
+          answer: q.answer,
+          why: q.why,
+          chosen: answers[i]?.c ?? null,
+        }))
+      : undefined,
+  };
+}
+
+async function finish(db, day, app, uid, s) {
+  const correct = s.answers.filter((a) => a?.ok).length;
+  const score = s.answers.reduce((t, a) => t + (a?.p ?? 0), 0);
+  await db
+    .prepare(
+      `UPDATE attempts SET cur=?, q_at=?, answers=?, correct=?, score=?, duration=?, submitted_at=? WHERE day=? AND app=? AND uid=? AND submitted_at IS NULL`,
+    )
+    .bind(
+      COUNT,
+      s.q_at,
+      JSON.stringify(s.answers),
+      correct,
+      score,
+      s.duration,
+      Date.now(),
+      day,
+      app,
+      uid,
+    )
+    .run();
+}
+
+// ─── Classements ────────────────────────────────────────────────────────────
+
+/** Liste complète classée (gardée 60 s en cache pour limiter les lectures). */
+async function ranking(ctx, scope, from, to) {
+  const cache = caches.default;
+  const live = to >= dayKey();
+  const cacheKey = new Request(`https://cache.rhetor/rank/${scope}/${from}/${to}`);
+  const hit = await cache.match(cacheKey);
+  if (hit) return hit.json();
+  const appFilter = scope === 'all' ? '' : 'AND a.app = ?3';
+  const stmt = ctx.env.DB.prepare(
+    `SELECT a.uid AS uid, COALESCE(p.name, 'Joueur') AS name, SUM(a.score) AS total,
+            SUM(a.correct) AS correct, COUNT(*) AS n, SUM(a.duration) AS dur
+       FROM attempts a LEFT JOIN players p ON p.uid = a.uid
+      WHERE a.submitted_at IS NOT NULL AND a.day BETWEEN ?1 AND ?2 ${appFilter}
+      GROUP BY a.uid
+      ORDER BY total DESC, dur ASC, MIN(a.submitted_at) ASC`,
+  );
+  const res = await (scope === 'all' ? stmt.bind(from, to) : stmt.bind(from, to, scope)).all();
+  const rows = res.results.map((r, i) => ({ ...r, rank: i + 1 }));
+  ctx.waitUntil(
+    cache.put(
+      cacheKey,
+      new Response(JSON.stringify(rows), {
+        headers: { 'Cache-Control': `max-age=${live ? 30 : 600}` },
+      }),
+    ),
+  );
+  return rows;
+}
+
+/** Grave les places des jours terminés (1er, podium, top 10) pour les profils. */
+async function finalizeDays(ctx) {
+  const db = ctx.env.DB;
+  const today = dayKey();
+  const done = (await db.prepare(`SELECT v FROM meta WHERE k='awarded_through'`).first())?.v;
+  if (done && done >= addDays(today, -1)) return;
+  const pending = await db
+    .prepare(
+      `SELECT DISTINCT day FROM attempts WHERE submitted_at IS NOT NULL AND day < ? ${done ? 'AND day > ?' : ''} ORDER BY day`,
+    )
+    .bind(...(done ? [today, done] : [today]))
+    .all();
+  for (const { day } of pending.results) {
+    const stmts = [];
+    for (const scope of SCOPES) {
+      const rows = await ranking(ctx, scope, day, day);
+      for (const r of rows.slice(0, 10))
+        stmts.push(
+          db
+            .prepare(`INSERT OR IGNORE INTO awards (day, scope, uid, rank) VALUES (?, ?, ?, ?)`)
+            .bind(day, scope, r.uid, r.rank),
+        );
+    }
+    if (stmts.length) await db.batch(stmts);
+  }
+  await db
+    .prepare(`INSERT OR REPLACE INTO meta (k, v) VALUES ('awarded_through', ?)`)
+    .bind(addDays(today, -1))
+    .run();
+}
+
+// ─── Titres ─────────────────────────────────────────────────────────────────
+
+function titlesOf(all, played, streak) {
+  const t = [];
+  if (all.firsts >= 10) t.push({ id: 'legende', label: 'Légende de Rhetor', tone: 'gold' });
+  else if (all.firsts >= 3) t.push({ id: 'champion', label: 'Champion', tone: 'gold' });
+  else if (all.firsts >= 1) t.push({ id: 'vainqueur', label: 'Vainqueur du jour', tone: 'gold' });
+  if (all.top3 >= 10) t.push({ id: 'podium', label: 'Abonné au podium', tone: 'silver' });
+  else if (all.top3 >= 1) t.push({ id: 'podium1', label: 'Sur le podium', tone: 'silver' });
+  if (all.top10 >= 30) t.push({ id: 'elite', label: 'Élite mondiale', tone: 'bronze' });
+  else if (all.top10 >= 5) t.push({ id: 'top10', label: 'Habitué du Top 10', tone: 'bronze' });
+  if (streak >= 30) t.push({ id: 'fidele', label: 'Fidèle au rendez-vous', tone: 'accent' });
+  else if (streak >= 7) t.push({ id: 'regulier', label: 'Régulier', tone: 'accent' });
+  if (played >= 100) t.push({ id: 'veteran', label: 'Vétéran', tone: 'accent' });
+  else if (played >= 1 && t.length === 0)
+    t.push({ id: 'candidat', label: 'Candidat', tone: 'accent' });
+  return t;
+}
+
+// ─── Routes ─────────────────────────────────────────────────────────────────
+
+async function body(request) {
+  try {
+    return await request.json();
+  } catch {
+    throw new HttpError(400, 'Requête illisible.');
+  }
+}
+
+function appOf(v) {
+  if (!APPS.includes(v)) throw new HttpError(400, 'App inconnue.');
+  return v;
+}
+
+function cleanName(v) {
+  const name = String(v ?? '')
+    .normalize('NFC')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (name.length < 2 || name.length > 24)
+    throw new HttpError(400, 'Le nom doit compter de 2 à 24 caractères.');
+  if (!/^[\p{L}\p{N}][\p{L}\p{N} .'’_-]*$/u.test(name))
+    throw new HttpError(400, 'Lettres, chiffres, espaces, points, tirets et apostrophes seulement.');
+  return name;
+}
+
+async function playerOf(db, uid) {
+  return db.prepare(`SELECT name FROM players WHERE uid=?`).bind(uid).first();
+}
+
+const routes = {
+  /** Mon nom de joueur, l'état de mes examens du jour et le compte à rebours. */
+  'GET me': async (ctx, user) => {
+    const db = ctx.env.DB;
+    const day = dayKey();
+    const player = await playerOf(db, user.uid);
+    const atts = await db
+      .prepare(`SELECT app, cur, submitted_at, score, correct FROM attempts WHERE day=? AND uid=?`)
+      .bind(day, user.uid)
+      .all();
+    const today = {};
+    for (const a of atts.results)
+      today[a.app] = a.submitted_at
+        ? { done: true, score: a.score, correct: a.correct }
+        : { done: false, started: true };
+    return {
+      day,
+      nextDayInMs: dayStart(addDays(day, 1)) - Date.now(),
+      player: player ? { name: player.name } : null,
+      suggestedName: (user.name || '').split(/\s+/)[0] || '',
+      today,
+      rules: { count: COUNT, timeMs: TIME_MS, basePoints: BASE_POINTS, speedPoints: SPEED_POINTS },
+    };
+  },
+
+  /** Choisir ou changer son nom affiché dans les classements. */
+  'POST name': async (ctx, user, request) => {
+    const name = cleanName((await body(request)).name);
+    const now = Date.now();
+    await ctx.env.DB.prepare(
+      `INSERT INTO players (uid, name, created_at, updated_at) VALUES (?, ?, ?, ?)
+       ON CONFLICT(uid) DO UPDATE SET name=excluded.name, updated_at=excluded.updated_at`,
+    )
+      .bind(user.uid, name, now, now)
+      .run();
+    return { name };
+  },
+
+  /** L'examen du jour est-il prêt ? (le prépare au besoin) */
+  'GET exam': async (ctx, user, request) => {
+    const app = appOf(new URL(request.url).searchParams.get('app'));
+    const day = dayKey();
+    const exam = await examOf(ctx, day, app);
+    const att = await ctx.env.DB.prepare(
+      `SELECT * FROM attempts WHERE day=? AND app=? AND uid=?`,
+    )
+      .bind(day, app, user.uid)
+      .first();
+    return {
+      day,
+      status: exam.status,
+      attempt: att && exam.questions ? summary(att, exam.questions) : null,
+    };
+  },
+
+  /** Commencer (ou reprendre) l'examen : renvoie la question en cours, sans sa réponse. */
+  'POST start': async (ctx, user, request) => {
+    const app = appOf((await body(request)).app);
+    const db = ctx.env.DB;
+    if (!(await playerOf(db, user.uid)))
+      throw new HttpError(409, 'Choisis d’abord ton nom de joueur.', { needName: true });
+    const day = dayKey();
+    const exam = await examOf(ctx, day, app);
+    if (exam.status !== 'ready')
+      throw new HttpError(425, 'L’examen du jour se prépare…', { preparing: true });
+    const now = Date.now();
+    await db
+      .prepare(
+        `INSERT OR IGNORE INTO attempts (day, app, uid, started_at, q_at) VALUES (?, ?, ?, ?, ?)`,
+      )
+      .bind(day, app, user.uid, now, now)
+      .run();
+    let att = await db
+      .prepare(`SELECT * FROM attempts WHERE day=? AND app=? AND uid=?`)
+      .bind(day, app, user.uid)
+      .first();
+    if (att.submitted_at) return { finished: summary(att, exam.questions) };
+    const s = catchUp(att, now);
+    if (s.cur >= COUNT) {
+      await finish(db, day, app, user.uid, s);
+      att = await db
+        .prepare(`SELECT * FROM attempts WHERE day=? AND app=? AND uid=?`)
+        .bind(day, app, user.uid)
+        .first();
+      return { finished: summary(att, exam.questions) };
+    }
+    if (s.cur !== att.cur)
+      await db
+        .prepare(
+          `UPDATE attempts SET cur=?, q_at=?, answers=?, duration=? WHERE day=? AND app=? AND uid=?`,
+        )
+        .bind(s.cur, s.q_at, JSON.stringify(s.answers), s.duration, day, app, user.uid)
+        .run();
+    const startsIn = Math.max(0, s.q_at - now);
+    return {
+      question: publicQuestion(exam.questions, s.cur),
+      count: COUNT,
+      startsInMs: startsIn,
+      leftMs: Math.min(TIME_MS, TIME_MS - Math.max(0, now - s.q_at)),
+      score: s.answers.reduce((t, a) => t + (a?.p ?? 0), 0),
+    };
+  },
+
+  /** Répondre à la question en cours (choice = null si le temps est écoulé). */
+  'POST answer': async (ctx, user, request) => {
+    const b = await body(request);
+    const app = appOf(b.app);
+    const index = Number(b.index);
+    const choice = b.choice === null ? null : Number(b.choice);
+    const db = ctx.env.DB;
+    const day = dayKey();
+    const exam = await examOf(ctx, day, app);
+    if (exam.status !== 'ready') throw new HttpError(409, 'Examen indisponible.');
+    const att = await db
+      .prepare(`SELECT * FROM attempts WHERE day=? AND app=? AND uid=?`)
+      .bind(day, app, user.uid)
+      .first();
+    if (!att) throw new HttpError(409, 'Examen non commencé.');
+    if (att.submitted_at) return { finished: summary(att, exam.questions) };
+    const now = Date.now();
+    const s = catchUp(att, now);
+    if (s.cur !== index || s.cur >= COUNT) {
+      // Question déjà passée (temps écoulé) : on renvoie l'état réel.
+      if (s.cur >= COUNT) {
+        await finish(db, day, app, user.uid, s);
+        const done = await db
+          .prepare(`SELECT * FROM attempts WHERE day=? AND app=? AND uid=?`)
+          .bind(day, app, user.uid)
+          .first();
+        return { late: true, finished: summary(done, exam.questions) };
+      }
+      return { late: true, resync: true };
+    }
+    const q = exam.questions[index];
+    const ms = Math.min(TIME_MS, Math.max(0, now - s.q_at));
+    const valid = Number.isInteger(choice) && choice >= 0 && choice <= 3;
+    const ok = valid && choice === q.answer;
+    const p = pointsFor(ok, ms);
+    s.answers[index] = { c: valid ? choice : null, ok, ms, p };
+    s.duration += ms;
+    s.cur = index + 1;
+    s.q_at = now + REVEAL_MS;
+    const reveal = { correct: ok, answer: q.answer, why: q.why, points: p };
+    const score = s.answers.reduce((t, a) => t + (a?.p ?? 0), 0);
+    if (s.cur >= COUNT) {
+      await finish(db, day, app, user.uid, s);
+      const done = await db
+        .prepare(`SELECT * FROM attempts WHERE day=? AND app=? AND uid=?`)
+        .bind(day, app, user.uid)
+        .first();
+      const rows = await ranking(ctx, app, day, day);
+      const me = rows.find((r) => r.uid === user.uid);
+      return {
+        reveal,
+        score,
+        finished: summary(done, exam.questions),
+        rank: me?.rank ?? null,
+        participants: rows.length,
+      };
+    }
+    const upd = await db
+      .prepare(
+        `UPDATE attempts SET cur=?, q_at=?, answers=?, duration=? WHERE day=? AND app=? AND uid=? AND cur=?`,
+      )
+      .bind(s.cur, s.q_at, JSON.stringify(s.answers), s.duration, day, app, user.uid, att.cur)
+      .run();
+    if (upd.meta.changes !== 1) return { late: true, resync: true };
+    return {
+      reveal,
+      score,
+      next: publicQuestion(exam.questions, s.cur),
+      startsInMs: REVEAL_MS,
+      leftMs: TIME_MS,
+    };
+  },
+
+  /** Classement : scope r1 | r2 | r3 | all ; period day | week | month | all. */
+  'GET board': async (ctx, user, request) => {
+    const p = new URL(request.url).searchParams;
+    const scope = SCOPES.includes(p.get('scope')) ? p.get('scope') : 'all';
+    const period = ['day', 'week', 'month', 'all'].includes(p.get('period'))
+      ? p.get('period')
+      : 'day';
+    const day = /^\d{4}-\d{2}-\d{2}$/.test(p.get('day') ?? '') ? p.get('day') : dayKey();
+    const [from, to] = periodRange(period, day);
+    const rows = await ranking(ctx, scope, from, to);
+    const strip = (r) => ({
+      rank: r.rank,
+      name: r.name,
+      total: r.total,
+      correct: r.correct,
+      n: r.n,
+      me: r.uid === user.uid || undefined,
+    });
+    const me = rows.find((r) => r.uid === user.uid);
+    return {
+      scope,
+      period,
+      from,
+      to,
+      live: to >= dayKey(),
+      participants: rows.length,
+      top: rows.slice(0, 100).map(strip),
+      me: me ? strip(me) : null,
+    };
+  },
+
+  /** Mes distinctions : 1res places, podiums, top 10, titres, historique. */
+  'GET profile': async (ctx, user) => {
+    const db = ctx.env.DB;
+    await finalizeDays(ctx);
+    const aw = await db
+      .prepare(
+        `SELECT scope, SUM(rank=1) AS firsts, SUM(rank<=3) AS top3, SUM(rank<=10) AS top10, MIN(rank) AS best
+           FROM awards WHERE uid=? GROUP BY scope`,
+      )
+      .bind(user.uid)
+      .all();
+    const byScope = Object.fromEntries(
+      SCOPES.map((s) => [s, { firsts: 0, top3: 0, top10: 0, best: null }]),
+    );
+    for (const r of aw.results)
+      byScope[r.scope] = { firsts: r.firsts, top3: r.top3, top10: r.top10, best: r.best };
+    const hist = await db
+      .prepare(
+        `SELECT a.day, a.app, a.score, a.correct, w.rank
+           FROM attempts a LEFT JOIN awards w ON w.day = a.day AND w.scope = a.app AND w.uid = a.uid
+          WHERE a.uid=? AND a.submitted_at IS NOT NULL ORDER BY a.day DESC LIMIT 60`,
+      )
+      .bind(user.uid)
+      .all();
+    const totals = await db
+      .prepare(
+        `SELECT COUNT(*) AS played, COUNT(DISTINCT day) AS days, COALESCE(SUM(score),0) AS points,
+                COALESCE(AVG(correct),0) AS avgCorrect
+           FROM attempts WHERE uid=? AND submitted_at IS NOT NULL`,
+      )
+      .bind(user.uid)
+      .first();
+    // Série : jours consécutifs avec au moins un examen (aujourd'hui ou hier compris).
+    const days = [...new Set(hist.results.map((h) => h.day))];
+    let streak = 0;
+    let cursor = dayKey();
+    if (days[0] !== cursor) cursor = addDays(cursor, -1);
+    for (const d of days) {
+      if (d !== cursor) break;
+      streak += 1;
+      cursor = addDays(cursor, -1);
+    }
+    const all = byScope.all;
+    const sum = (k) => APPS.reduce((t, a) => t + (byScope[a][k] ?? 0), 0);
+    const combined = { firsts: sum('firsts') + all.firsts, top3: sum('top3') + all.top3, top10: sum('top10') + all.top10 };
+    return {
+      player: (await playerOf(db, user.uid)) ?? null,
+      scopes: byScope,
+      totals: { ...totals, avgCorrect: Math.round((totals?.avgCorrect ?? 0) * 10) / 10, streak },
+      titles: titlesOf(combined, totals?.played ?? 0, streak),
+      history: hist.results,
+    };
+  },
+};
+
+export async function onRequest(ctx) {
+  const { request, params } = ctx;
+  if (request.method === 'OPTIONS')
+    return new Response(null, { status: 204, headers: corsHeaders(request) });
+  try {
+    if (!ctx.env.DB) throw new HttpError(503, 'Le concours n’est pas encore installé (base D1).');
+    const path = Array.isArray(params.path) ? params.path.join('/') : String(params.path ?? '');
+    const handler = routes[`${request.method} ${path}`];
+    if (!handler) throw new HttpError(404, 'Introuvable.');
+    await ensureSchema(ctx.env.DB);
+    const user = await authenticate(request);
+    return json(request, await handler(ctx, user, request));
+  } catch (e) {
+    if (e instanceof HttpError) return json(request, { error: e.message, ...(e.extra ?? {}) }, e.status);
+    console.error('contest', e?.message ?? e);
+    return json(request, { error: 'Erreur du serveur. Réessaie dans un instant.' }, 500);
+  }
+}
