@@ -210,6 +210,7 @@ async function ensureSchema(db) {
       `CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)`,
       `CREATE TABLE IF NOT EXISTS push_subs (endpoint TEXT PRIMARY KEY, uid TEXT NOT NULL, app TEXT NOT NULL, minute INTEGER NOT NULL, last_day TEXT, created_at INTEGER)`,
       `CREATE INDEX IF NOT EXISTS push_minute ON push_subs (minute)`,
+      `CREATE TABLE IF NOT EXISTS ai_usage (uid TEXT NOT NULL, day TEXT NOT NULL, n INTEGER DEFAULT 0, heavy INTEGER DEFAULT 0, PRIMARY KEY (uid, day))`,
       `CREATE TABLE IF NOT EXISTS reports (day TEXT NOT NULL, app TEXT NOT NULL, idx INTEGER NOT NULL, uid TEXT NOT NULL, note TEXT, created_at INTEGER, PRIMARY KEY (day, app, idx, uid))`,
     ].map((s) => db.prepare(s)),
   );
@@ -669,6 +670,129 @@ async function maybeTick(ctx) {
   if (Date.now() - last < 10 * 60_000) return;
   await db.prepare(`INSERT OR REPLACE INTO meta (k, v) VALUES ('push_tick', ?)`).bind(String(Date.now())).run();
   ctx.waitUntil(pushTick(ctx.env).catch(() => 0));
+}
+
+// ─── IA de l'équipe (les utilisateurs n'ont plus de clé à fournir) ─────────
+
+/** Limites par compte activé et par jour : appels courts, et analyses lourdes (vidéo, audio). */
+const AI_DAILY = 150;
+const AI_HEAVY_DAILY = 20;
+
+async function useAiQuota(db, uid, heavy) {
+  const day = dayKey();
+  await db
+    .prepare(`INSERT INTO ai_usage (uid, day, n, heavy) VALUES (?, ?, 0, 0) ON CONFLICT(uid, day) DO NOTHING`)
+    .bind(uid, day)
+    .run();
+  const row = await db.prepare(`SELECT n, heavy FROM ai_usage WHERE uid=? AND day=?`).bind(uid, day).first();
+  if (row.n >= AI_DAILY || (heavy && row.heavy >= AI_HEAVY_DAILY))
+    throw new HttpError(
+      429,
+      heavy
+        ? `Limite du jour atteinte (${AI_HEAVY_DAILY} analyses de vidéo ou d’audio). Reviens demain, ou ajoute ta propre clé dans Paramètres.`
+        : 'Limite d’IA du jour atteinte. Reviens demain, ou ajoute ta propre clé dans Paramètres.',
+    );
+  await db
+    .prepare(`UPDATE ai_usage SET n = n + 1, heavy = heavy + ? WHERE uid=? AND day=?`)
+    .bind(heavy ? 1 : 0, uid, day)
+    .run();
+}
+
+const keysOf = (v) =>
+  String(v ?? '')
+    .split(/[\s,;]+/)
+    .filter(Boolean)
+    .sort(() => Math.random() - 0.5);
+
+/** Fournisseurs « compatibles OpenAI » de l'équipe, dans l'ordre : Gemini, puis Groq. */
+function chatUpstreams(env) {
+  const out = [];
+  for (const key of keysOf(env.GEMINI_KEYS ?? env.GEMINI_KEY))
+    out.push({
+      url: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
+      key,
+      model: env.GEMINI_MODEL || 'gemini-3.5-flash-lite',
+      gemini: true,
+    });
+  for (const key of keysOf(env.GROQ_KEYS ?? env.GROQ_KEY))
+    out.push({
+      url: 'https://api.groq.com/openai/v1/chat/completions',
+      key,
+      model: env.GROQ_MODEL || 'openai/gpt-oss-120b',
+      gemini: false,
+    });
+  return out;
+}
+
+function passthrough(request, res) {
+  const headers = new Headers(corsHeaders(request));
+  headers.set('Content-Type', res.headers.get('Content-Type') ?? 'application/json');
+  headers.set('Cache-Control', 'no-store');
+  return new Response(res.body, { status: res.status, headers });
+}
+
+/** Proxy « chat/completions » : même format qu'OpenAI, flux compris. */
+async function aiChat(ctx, user, request) {
+  if (!user.active) throw new HttpError(402, 'L’IA est réservée aux comptes activés.', { needPremium: true });
+  const req = await body(request);
+  await useAiQuota(ctx.env.DB, user.uid, false);
+  const ups = chatUpstreams(ctx.env);
+  if (!ups.length) throw new HttpError(503, 'IA de l’équipe pas encore configurée.');
+  let last = null;
+  for (const u of ups) {
+    const payload = { ...req, model: u.model };
+    if (u.gemini) delete payload.reasoning_effort;
+    else if (/gpt-oss/.test(u.model)) payload.reasoning_effort = 'low';
+    let res;
+    try {
+      res = await fetch(u.url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${u.key}` },
+        body: JSON.stringify(payload),
+      });
+    } catch (e) {
+      last = new HttpError(502, String(e?.message ?? e));
+      continue;
+    }
+    if (res.ok) return passthrough(request, res);
+    // Quota, clé ou panne : on passe au suivant. Requête invalide : on la renvoie telle quelle.
+    if ([401, 403, 404, 429].includes(res.status) || res.status >= 500) {
+      last = res;
+      continue;
+    }
+    return passthrough(request, res);
+  }
+  if (last instanceof Response) return passthrough(request, last);
+  throw last ?? new HttpError(503, 'IA indisponible pour le moment.');
+}
+
+/** Proxy Gemini « generateContent » (vidéo YouTube, audio). */
+async function aiGemini(ctx, user, request, model) {
+  if (!user.active) throw new HttpError(402, 'L’IA est réservée aux comptes activés.', { needPremium: true });
+  if (!/^[\w.-]{3,60}$/.test(model)) throw new HttpError(400, 'Modèle invalide.');
+  const raw = await request.text();
+  if (raw.length > 25_000_000) throw new HttpError(413, 'Fichier trop lourd.');
+  await useAiQuota(ctx.env.DB, user.uid, true);
+  const keys = keysOf(ctx.env.GEMINI_KEYS ?? ctx.env.GEMINI_KEY);
+  if (!keys.length) throw new HttpError(503, 'IA de l’équipe pas encore configurée.');
+  let last = null;
+  for (const key of keys) {
+    let res;
+    try {
+      res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+        { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key }, body: raw },
+      );
+    } catch (e) {
+      last = new HttpError(502, String(e?.message ?? e));
+      continue;
+    }
+    if (res.ok || !([401, 403, 429].includes(res.status) || res.status >= 500))
+      return passthrough(request, res);
+    last = res;
+  }
+  if (last instanceof Response) return passthrough(request, last);
+  throw last;
 }
 
 // ─── Routes ─────────────────────────────────────────────────────────────────
@@ -1136,13 +1260,19 @@ export async function onRequest(ctx) {
     if (!ctx.env.DB) throw new HttpError(503, 'Le concours n’est pas encore installé (base D1).');
     const path = Array.isArray(params.path) ? params.path.join('/') : String(params.path ?? '');
     const handler = routes[`${request.method} ${path}`];
-    if (!handler && path !== 'push/key' && path !== 'push/tick') throw new HttpError(404, 'Introuvable.');
+    if (!handler && path !== 'push/key' && path !== 'push/tick' && !path.startsWith('ai/'))
+      throw new HttpError(404, 'Introuvable.');
     await ensureSchema(ctx.env.DB);
     if (path === 'push/key')
       return json(request, { key: (await vapidKeys(ctx.env.DB)).pub });
     if (path === 'push/tick') return json(request, { sent: await pushTick(ctx.env) });
     ctx.waitUntil(maybeTick(ctx).catch(() => undefined));
     const user = await authenticate(request);
+    if (path === 'ai/v1/chat/completions' && request.method === 'POST')
+      return await aiChat(ctx, user, request);
+    if (path.startsWith('ai/gemini/') && request.method === 'POST')
+      return await aiGemini(ctx, user, request, path.slice('ai/gemini/'.length));
+    if (!handler) throw new HttpError(404, 'Introuvable.');
     return json(request, await handler(ctx, user, request));
   } catch (e) {
     if (e instanceof HttpError) return json(request, { error: e.message, ...(e.extra ?? {}) }, e.status);
