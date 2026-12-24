@@ -268,10 +268,14 @@ async function askGemini(env, prompt) {
     .split(/[\s,;]+/)
     .filter(Boolean);
   if (!keys.length) throw new Error('Aucune clé Gemini configurée (GEMINI_KEYS).');
-  const models = [env.GEMINI_MODEL || 'gemini-3.6-flash', 'gemini-3.5-flash-lite'];
+  // Flash-Lite : rapide (le serveur n'a qu'environ 30 s en arrière-plan) et assez bon ici.
+  const models = [env.GEMINI_MODEL || 'gemini-3.5-flash-lite'];
+  const until = Date.now() + 27_000;
   let last = 'échec';
-  for (const model of [...new Set(models)]) {
+  for (const model of models) {
     for (const key of keys.sort(() => Math.random() - 0.5)) {
+      const budget = until - Date.now();
+      if (budget < 4_000) break;
       try {
         const r = await fetch(
           `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
@@ -286,7 +290,7 @@ async function askGemini(env, prompt) {
                 thinkingConfig: { thinkingLevel: 'low' },
               },
             }),
-            signal: AbortSignal.timeout(24_000),
+            signal: AbortSignal.timeout(budget),
           },
         );
         if (!r.ok) {
