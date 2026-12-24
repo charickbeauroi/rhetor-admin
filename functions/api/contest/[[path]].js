@@ -158,28 +158,28 @@ async function firestoreDoc(token, path) {
   return r.json();
 }
 
-/** L'accès Rhetor doit être activé (même règle que dans les apps). */
-async function requireActive(token, user) {
-  if (user.verified && OWNERS.includes(user.email)) return;
+/** Compte activé (payant) ? Un compte gratuit joue une fois par semaine et par app. */
+async function isActive(token, user) {
+  if (user.verified && OWNERS.includes(user.email)) return true;
   const hit = accessCache.get(user.uid);
-  if (hit && hit.until > Date.now()) {
-    if (hit.active) return;
-    throw new HttpError(403, 'Ton accès Rhetor n’est pas encore activé.');
-  }
+  if (hit && hit.until > Date.now()) return hit.active;
   const [acc, team] = await Promise.all([
     firestoreDoc(token, `access/${user.uid}`),
     user.email ? firestoreDoc(token, `team/${encodeURIComponent(user.email)}`) : null,
   ]);
-  const active = !!team || acc?.fields?.active?.booleanValue === true;
+  const end = acc?.fields?.until?.timestampValue;
+  const active =
+    !!team ||
+    (acc?.fields?.active?.booleanValue === true && (!end || Date.parse(end) > Date.now()));
   accessCache.set(user.uid, { active, until: Date.now() + (active ? 30 : 2) * 60_000 });
-  if (!active) throw new HttpError(403, 'Ton accès Rhetor n’est pas encore activé.');
+  return active;
 }
 
 async function authenticate(request) {
   const token = /^Bearer\s+(.+)$/.exec(request.headers.get('Authorization') ?? '')?.[1];
   if (!token) throw new HttpError(401, 'Connexion requise.');
   const user = await verifyToken(token);
-  await requireActive(token, user);
+  user.active = await isActive(token, user);
   return user;
 }
 
@@ -511,6 +511,22 @@ function titlesOf(all, played, streak) {
   return t;
 }
 
+// ─── Version gratuite : un examen par semaine et par app ─────────────────────
+
+/** Jour d'un examen gratuit déjà passé cette semaine (autre qu'aujourd'hui), sinon null. */
+async function freeUsedOn(db, uid, app, day) {
+  const [from, to] = periodRange('week', day);
+  const row = await db
+    .prepare(
+      `SELECT day FROM attempts WHERE uid=? AND app=? AND day BETWEEN ? AND ? AND day <> ? LIMIT 1`,
+    )
+    .bind(uid, app, from, to, day)
+    .first();
+  return row?.day ?? null;
+}
+
+const nextWeekInMs = (day) => dayStart(addDays(periodRange('week', day)[1], 1)) - Date.now();
+
 // ─── Routes ─────────────────────────────────────────────────────────────────
 
 async function body(request) {
@@ -553,6 +569,9 @@ const routes = {
       .bind(day, user.uid)
       .all();
     const today = {};
+    const free = {};
+    if (!user.active)
+      for (const app of APPS) free[app] = await freeUsedOn(db, user.uid, app, day);
     for (const a of atts.results)
       today[a.app] = a.submitted_at
         ? { done: true, score: a.score, correct: a.correct }
@@ -561,6 +580,10 @@ const routes = {
       day,
       nextDayInMs: dayStart(addDays(day, 1)) - Date.now(),
       player: player ? { name: player.name } : null,
+      premium: user.active,
+      // Version gratuite : jour déjà utilisé cette semaine (par app) et fin de la semaine.
+      freeUsed: user.active ? null : free,
+      nextWeekInMs: nextWeekInMs(day),
       suggestedName: (user.name || '').split(/\s+/)[0] || '',
       today,
       rules: { count: COUNT, timeMs: TIME_MS, basePoints: BASE_POINTS, speedPoints: SPEED_POINTS },
@@ -607,6 +630,15 @@ const routes = {
     const exam = await examOf(ctx, day, app);
     if (exam.status !== 'ready')
       throw new HttpError(425, 'L’examen du jour se prépare…', { preparing: true });
+    if (!user.active) {
+      const used = await freeUsedOn(db, user.uid, app, day);
+      if (used)
+        throw new HttpError(
+          402,
+          'Version gratuite : un examen par semaine. Active ton compte pour jouer tous les jours.',
+          { needPremium: true, usedOn: used, nextWeekInMs: nextWeekInMs(day) },
+        );
+    }
     const now = Date.now();
     await db
       .prepare(
