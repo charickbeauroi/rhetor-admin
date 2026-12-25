@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Rhetor · Vérifier la clé Firebase</title>
+<link rel="stylesheet" href="/outil-cle.css">
+</head>
+<body>
+<main>
+  <div class="card">
+    <h1>Vérifier la clé Firebase</h1>
+    <p>Choisis le fichier <b>.json</b> téléchargé depuis Firebase. Il est lu <b>uniquement sur cet ordinateur</b> : rien n’est envoyé nulle part.</p>
+    <label class="drop" for="f">📄 Choisir le fichier .json</label>
+    <input id="f" type="file" accept=".json,application/json">
+    <p id="msg"></p>
+    <button id="copy" disabled>Copier la clé pour Cloudflare</button>
+    <small>Ensuite, dans Cloudflare (rhetor-admin › Settings › Variables and secrets), clique sur la case de FIREBASE_SA, colle avec Ctrl+V, puis Save.</small>
+  </div>
+</main>
+<script src="/outil-cle.js"></script>
+</body>
+</html>
