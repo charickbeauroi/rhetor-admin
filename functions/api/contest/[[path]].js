@@ -1318,6 +1318,12 @@ const routes = {
           realNewlines: (k.match(/\n/g) ?? []).length,
           escapedNewlines: (k.match(/\\n/g) ?? []).length,
           bytes: pemBytes(k).length,
+          der: (() => {
+            const b = pemBytes(k);
+            return { tag: b[0], lenTag: b[1], declared: (b[2] << 8) | b[3], last: b[b.length - 1] };
+          })(),
+          b64chars: String(k).replace(/-----[^-]+-----/g, '').replace(/[^A-Za-z0-9+/=]/g, '').length,
+          odd: [...new Set(String(k).replace(/-----[^-]+-----/g, '').replace(/[A-Za-z0-9+/=\n]/g, ''))].map((c) => c.charCodeAt(0)),
         };
       } catch (err) {
         out.keyShape = String(err?.message ?? err);
