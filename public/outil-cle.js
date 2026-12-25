@@ -15,7 +15,14 @@
       if (sa.type !== 'service_account' || !sa.private_key || !sa.client_email)
         throw new Error('ce n’est pas une clé de compte de service Firebase');
       await crypto.subtle.importKey('pkcs8', der(sa.private_key), { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['sign']);
-      text = JSON.stringify(sa);
+      // Format sans caractères spéciaux (chiffres et lettres a-f) : rien ne peut l'abîmer au collage.
+      const bytes = der(sa.private_key);
+      const hex = [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
+      const sum = [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))]
+        .slice(0, 4)
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('');
+      text = `rhetor1:${sa.client_email}:${hex}:${sum}`;
       msg.innerHTML = '<span class="ok">✓ Clé valide.</span> Appuie sur le bouton pour la copier.';
       btn.disabled = false;
     } catch (err) {

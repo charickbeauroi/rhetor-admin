@@ -818,14 +818,34 @@ function pemBytes(pem) {
   return bytes;
 }
 
-async function adminToken(env) {
-  if (saToken && Date.now() < saTokenUntil) return saToken;
-  let sa;
+/**
+ * Compte de service : soit le format « rhetor1:e-mail:clé-en-hexadécimal:contrôle » produit par
+ * l'outil rhetor-admin.pages.dev/outil-cle.html (insensible au copier-coller), soit le JSON brut.
+ */
+async function serviceAccount(env) {
+  const raw = String(env.FIREBASE_SA ?? '').trim();
+  const m = /^rhetor1:([^:\s]+):([0-9a-f]+):([0-9a-f]{8})$/i.exec(raw.replace(/\s+/g, ''));
+  if (m) {
+    const der = Uint8Array.from(m[2].match(/../g), (h) => parseInt(h, 16));
+    const sum = [...new Uint8Array(await crypto.subtle.digest('SHA-256', der))]
+      .slice(0, 4)
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+    if (sum !== m[3].toLowerCase())
+      throw new HttpError(503, 'Clé Firebase abîmée au collage : recopie-la avec l’outil.');
+    return { client_email: m[1], der };
+  }
   try {
-    sa = JSON.parse(env.FIREBASE_SA ?? '');
+    const sa = JSON.parse(raw);
+    return { client_email: sa.client_email, der: pemBytes(sa.private_key) };
   } catch {
     throw new HttpError(503, 'Activation automatique pas encore configurée.', { notConfigured: true });
   }
+}
+
+async function adminToken(env) {
+  if (saToken && Date.now() < saTokenUntil) return saToken;
+  const sa = await serviceAccount(env);
   const now = Math.floor(Date.now() / 1000);
   const enc = (o) => b64url(new TextEncoder().encode(JSON.stringify(o)));
   const unsigned = `${enc({ alg: 'RS256', typ: 'JWT' })}.${enc({
@@ -835,7 +855,7 @@ async function adminToken(env) {
     iat: now,
     exp: now + 3600,
   })}`;
-  const key = await crypto.subtle.importKey('pkcs8', pemBytes(sa.private_key), { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['sign']);
+  const key = await crypto.subtle.importKey('pkcs8', sa.der, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['sign']);
   const sig = await crypto.subtle.sign('RSASSA-PKCS1-v1_5', key, new TextEncoder().encode(unsigned));
   const res = await fetch('https://oauth2.googleapis.com/token', {
     method: 'POST',
