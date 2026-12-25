@@ -1288,6 +1288,24 @@ const routes = {
     return { ok: true };
   },
 
+  /** Équipe : état des branchements du serveur (sans rien modifier). */
+  'GET admin/health': async (ctx, user) => {
+    requireEditor(user);
+    const out = {
+      gemini: keysOf(ctx.env.GEMINI_KEYS ?? ctx.env.GEMINI_KEY).length,
+      groq: keysOf(ctx.env.GROQ_KEYS ?? ctx.env.GROQ_KEY).length,
+      firebase: false,
+      paymentMode: ctx.env.PAYMENT_MODE || 'beta',
+    };
+    try {
+      await readAccess(ctx.env, user.uid);
+      out.firebase = true;
+    } catch (e) {
+      out.firebaseError = e?.message ?? String(e);
+    }
+    return out;
+  },
+
   /** Équipe : examens d'une période (avec les réponses), signalements et participants. */
   'GET admin/exams': async (ctx, user, request) => {
     requireEditor(user);
