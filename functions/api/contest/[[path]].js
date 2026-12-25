@@ -807,7 +807,11 @@ let saToken = null;
 let saTokenUntil = 0;
 
 function pemBytes(pem) {
-  const b64 = pem.replace(/-----[^-]+-----/g, '').replace(/\s+/g, '');
+  // Tolère une clé collée avec des « \n » écrits en toutes lettres ou des caractères parasites.
+  const b64 = String(pem)
+    .replace(/\\n/g, '\n')
+    .replace(/-----[^-]+-----/g, '')
+    .replace(/[^A-Za-z0-9+/=]/g, '');
   return Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
 }
 
@@ -1302,6 +1306,22 @@ const routes = {
       out.firebase = true;
     } catch (e) {
       out.firebaseError = e?.message ?? String(e);
+      // Forme de la clé (rien de secret) pour comprendre un collage abîmé.
+      try {
+        const sa = JSON.parse(ctx.env.FIREBASE_SA ?? '');
+        const k = String(sa.private_key ?? '');
+        out.keyShape = {
+          fields: Object.keys(sa).length,
+          type: sa.type,
+          length: k.length,
+          begins: k.slice(0, 27),
+          realNewlines: (k.match(/\n/g) ?? []).length,
+          escapedNewlines: (k.match(/\\n/g) ?? []).length,
+          bytes: pemBytes(k).length,
+        };
+      } catch (err) {
+        out.keyShape = String(err?.message ?? err);
+      }
     }
     return out;
   },
