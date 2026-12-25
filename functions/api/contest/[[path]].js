@@ -1311,6 +1311,24 @@ const routes = {
       out.firebaseError = e?.message ?? String(e);
       // Forme de la clé (rien de secret) pour comprendre un collage abîmé.
       try {
+        const raw = String(ctx.env.FIREBASE_SA ?? '');
+        const sa0 = JSON.parse(raw);
+        const k0 = String(sa0.private_key ?? '');
+        const body = k0.replace(/-----[^-]+-----/g, '');
+        const lines = body.split('\n').map((l) => l.length);
+        out.rawShape = {
+          rawLength: raw.length,
+          keyLength: k0.length,
+          lines,
+          eqAt: [...body.matchAll(/=/g)].map((m) => m.index),
+          bodyLen: body.replace(/[^A-Za-z0-9+/=]/g, '').length,
+          spaces: (k0.match(/ /g) ?? []).length,
+          ends: k0.slice(-26),
+        };
+      } catch (err) {
+        out.rawShape = String(err?.message ?? err);
+      }
+      try {
         const sa = JSON.parse(ctx.env.FIREBASE_SA ?? '');
         const k = String(sa.private_key ?? '');
         out.keyShape = {
