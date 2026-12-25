@@ -812,7 +812,10 @@ function pemBytes(pem) {
     .replace(/\\n/g, '\n')
     .replace(/-----[^-]+-----/g, '')
     .replace(/[^A-Za-z0-9+/=]/g, '');
-  return Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+  const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+  // Ignore d'éventuels octets en trop après la structure DER (longueur annoncée en tête).
+  if (bytes[0] === 0x30 && bytes[1] === 0x82) return bytes.slice(0, ((bytes[2] << 8) | bytes[3]) + 4);
+  return bytes;
 }
 
 async function adminToken(env) {
