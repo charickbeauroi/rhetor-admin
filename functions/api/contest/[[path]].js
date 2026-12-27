@@ -722,6 +722,7 @@ async function useAiQuota(db, uid, kind, cost) {
 
 /** Rend le quota d'une demande qui n'a pas abouti. */
 async function refundAiQuota(db, uid, q) {
+  if (!q) return;
   await db.prepare(`UPDATE ai_quota SET used = MAX(0, used - ?) WHERE uid=? AND day=? AND kind=?`).bind(q.cost, uid, q.day, q.kind).run();
 }
 
@@ -762,7 +763,8 @@ function passthrough(request, res) {
 async function aiChat(ctx, user, request, kind, cost) {
   if (!user.active) throw new HttpError(402, 'L’IA est réservée aux comptes activés.', { needPremium: true });
   const req = await body(request);
-  const q = await useAiQuota(ctx.env.DB, user.uid, kind, cost);
+  // L'équipe (droit « séries ») n'a pas de limite : elle prépare les cartes de tout le monde.
+  const q = user.editor ? null : await useAiQuota(ctx.env.DB, user.uid, kind, cost);
   const ups = chatUpstreams(ctx.env);
   if (!ups.length) throw new HttpError(503, 'IA de l’équipe pas encore configurée.');
   let last = null;
@@ -801,7 +803,7 @@ async function aiGemini(ctx, user, request, model, kind, cost) {
   if (!/^[\w.-]{3,60}$/.test(model)) throw new HttpError(400, 'Modèle invalide.');
   const raw = await request.text();
   if (raw.length > 25_000_000) throw new HttpError(413, 'Fichier trop lourd.');
-  const q = await useAiQuota(ctx.env.DB, user.uid, kind || 'video', cost);
+  const q = user.editor ? null : await useAiQuota(ctx.env.DB, user.uid, kind || 'video', cost);
   const keys = keysOf(ctx.env.GEMINI_KEYS ?? ctx.env.GEMINI_KEY);
   if (!keys.length) throw new HttpError(503, 'IA de l’équipe pas encore configurée.');
   let last = null;
