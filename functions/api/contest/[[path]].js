@@ -215,6 +215,11 @@ async function ensureSchema(db) {
       `CREATE TABLE IF NOT EXISTS payments (id TEXT PRIMARY KEY, uid TEXT NOT NULL, amount INTEGER, mode TEXT, until INTEGER, created_at INTEGER)`,
       `CREATE TABLE IF NOT EXISTS referral_codes (code TEXT PRIMARY KEY, uid TEXT UNIQUE NOT NULL)`,
       `CREATE TABLE IF NOT EXISTS referrals (referee TEXT PRIMARY KEY, referrer TEXT NOT NULL, created_at INTEGER, rewarded INTEGER DEFAULT 0)`,
+      `CREATE TABLE IF NOT EXISTS ai_quota (uid TEXT NOT NULL, day TEXT NOT NULL, kind TEXT NOT NULL, used INTEGER DEFAULT 0, PRIMARY KEY (uid, day, kind))`,
+      `CREATE TABLE IF NOT EXISTS daily_queue (id INTEGER PRIMARY KEY AUTOINCREMENT, app TEXT NOT NULL, term TEXT NOT NULL, card TEXT NOT NULL, source TEXT NOT NULL, added_at INTEGER, added_by TEXT)`,
+      `CREATE INDEX IF NOT EXISTS daily_queue_app ON daily_queue (app, id)`,
+      `CREATE TABLE IF NOT EXISTS daily_sent (day TEXT NOT NULL, app TEXT NOT NULL, cards TEXT NOT NULL, team INTEGER DEFAULT 0, ia INTEGER DEFAULT 0, sent_at INTEGER, PRIMARY KEY (day, app))`,
+      `CREATE TABLE IF NOT EXISTS daily_terms (app TEXT NOT NULL, term TEXT NOT NULL, PRIMARY KEY (app, term))`,
       `CREATE TABLE IF NOT EXISTS reports (day TEXT NOT NULL, app TEXT NOT NULL, idx INTEGER NOT NULL, uid TEXT NOT NULL, note TEXT, created_at INTEGER, PRIMARY KEY (day, app, idx, uid))`,
     ].map((s) => db.prepare(s)),
   );
@@ -678,28 +683,46 @@ async function maybeTick(ctx) {
 
 // ─── IA de l'équipe (les utilisateurs n'ont plus de clé à fournir) ─────────
 
-/** Limites par compte activé et par jour : appels courts, et analyses lourdes (vidéo, audio). */
-const AI_DAILY = 150;
-const AI_HEAVY_DAILY = 20;
+/**
+ * Limites par compte activé et par jour, comptées en ce que la personne reçoit :
+ * cartes créées, corrections d'oral, corrections « Utilise-le ». Les tâches de fond (bg)
+ * et l'analyse des vidéos ont une limite haute, invisible. Avec sa propre clé : aucune limite.
+ */
+const AI_LIMITS = { cards: 30, oral: 5, useit: 15, video: 10, bg: 150 };
+const AI_LABEL = {
+  cards: 'cartes créées par l’IA',
+  oral: 'corrections d’exercices oraux',
+  useit: 'corrections « Utilise-le »',
+  video: 'analyses de vidéos',
+  bg: 'demandes à l’IA',
+};
 
-async function useAiQuota(db, uid, heavy) {
+async function quotaUsed(db, uid, day) {
+  const rows = (await db.prepare(`SELECT kind, used FROM ai_quota WHERE uid=? AND day=?`).bind(uid, day).all()).results;
+  return Object.fromEntries(rows.map((r) => [r.kind, r.used]));
+}
+
+async function useAiQuota(db, uid, kind, cost) {
+  if (!AI_LIMITS[kind]) kind = 'bg';
+  cost = Math.max(1, Math.min(50, Math.round(cost) || 1));
   const day = dayKey();
-  await db
-    .prepare(`INSERT INTO ai_usage (uid, day, n, heavy) VALUES (?, ?, 0, 0) ON CONFLICT(uid, day) DO NOTHING`)
-    .bind(uid, day)
-    .run();
-  const row = await db.prepare(`SELECT n, heavy FROM ai_usage WHERE uid=? AND day=?`).bind(uid, day).first();
-  if (row.n >= AI_DAILY || (heavy && row.heavy >= AI_HEAVY_DAILY))
+  const used = (await quotaUsed(db, uid, day))[kind] ?? 0;
+  if (used >= AI_LIMITS[kind])
     throw new HttpError(
       429,
-      heavy
-        ? `Limite du jour atteinte (${AI_HEAVY_DAILY} analyses de vidéo ou d’audio). Reviens demain, ou ajoute ta propre clé dans Paramètres.`
-        : 'Limite d’IA du jour atteinte. Reviens demain, ou ajoute ta propre clé dans Paramètres.',
+      `Limite du jour atteinte : ${AI_LIMITS[kind]} ${AI_LABEL[kind]}. Reviens demain, ou ajoute ta propre clé IA dans Paramètres pour ne plus avoir de limite.`,
+      { quota: kind, limit: AI_LIMITS[kind] },
     );
   await db
-    .prepare(`UPDATE ai_usage SET n = n + 1, heavy = heavy + ? WHERE uid=? AND day=?`)
-    .bind(heavy ? 1 : 0, uid, day)
+    .prepare(`INSERT INTO ai_quota (uid, day, kind, used) VALUES (?, ?, ?, ?) ON CONFLICT(uid, day, kind) DO UPDATE SET used = used + excluded.used`)
+    .bind(uid, day, kind, Math.min(cost, AI_LIMITS[kind] - used))
     .run();
+  return { kind, cost: Math.min(cost, AI_LIMITS[kind] - used), day };
+}
+
+/** Rend le quota d'une demande qui n'a pas abouti. */
+async function refundAiQuota(db, uid, q) {
+  await db.prepare(`UPDATE ai_quota SET used = MAX(0, used - ?) WHERE uid=? AND day=? AND kind=?`).bind(q.cost, uid, q.day, q.kind).run();
 }
 
 const keysOf = (v) =>
@@ -736,10 +759,10 @@ function passthrough(request, res) {
 }
 
 /** Proxy « chat/completions » : même format qu'OpenAI, flux compris. */
-async function aiChat(ctx, user, request) {
+async function aiChat(ctx, user, request, kind, cost) {
   if (!user.active) throw new HttpError(402, 'L’IA est réservée aux comptes activés.', { needPremium: true });
   const req = await body(request);
-  await useAiQuota(ctx.env.DB, user.uid, false);
+  const q = await useAiQuota(ctx.env.DB, user.uid, kind, cost);
   const ups = chatUpstreams(ctx.env);
   if (!ups.length) throw new HttpError(503, 'IA de l’équipe pas encore configurée.');
   let last = null;
@@ -764,19 +787,21 @@ async function aiChat(ctx, user, request) {
       last = res;
       continue;
     }
+    await refundAiQuota(ctx.env.DB, user.uid, q);
     return passthrough(request, res);
   }
+  await refundAiQuota(ctx.env.DB, user.uid, q);
   if (last instanceof Response) return passthrough(request, last);
   throw last ?? new HttpError(503, 'IA indisponible pour le moment.');
 }
 
 /** Proxy Gemini « generateContent » (vidéo YouTube, audio). */
-async function aiGemini(ctx, user, request, model) {
+async function aiGemini(ctx, user, request, model, kind, cost) {
   if (!user.active) throw new HttpError(402, 'L’IA est réservée aux comptes activés.', { needPremium: true });
   if (!/^[\w.-]{3,60}$/.test(model)) throw new HttpError(400, 'Modèle invalide.');
   const raw = await request.text();
   if (raw.length > 25_000_000) throw new HttpError(413, 'Fichier trop lourd.');
-  await useAiQuota(ctx.env.DB, user.uid, true);
+  const q = await useAiQuota(ctx.env.DB, user.uid, kind || 'video', cost);
   const keys = keysOf(ctx.env.GEMINI_KEYS ?? ctx.env.GEMINI_KEY);
   if (!keys.length) throw new HttpError(503, 'IA de l’équipe pas encore configurée.');
   let last = null;
@@ -791,10 +816,14 @@ async function aiGemini(ctx, user, request, model) {
       last = new HttpError(502, String(e?.message ?? e));
       continue;
     }
-    if (res.ok || !([401, 403, 429].includes(res.status) || res.status >= 500))
+    if (res.ok) return passthrough(request, res);
+    if (!([401, 403, 429].includes(res.status) || res.status >= 500)) {
+      await refundAiQuota(ctx.env.DB, user.uid, q);
       return passthrough(request, res);
+    }
     last = res;
   }
+  await refundAiQuota(ctx.env.DB, user.uid, q);
   if (last instanceof Response) return passthrough(request, last);
   throw last;
 }
@@ -937,6 +966,143 @@ async function rewardReferral(env, uid) {
   return true;
 }
 
+// ─── Cartes du jour : file de l'équipe, 10 par jour, l'IA en relais ─────────
+
+const DAILY_COUNT = 10;
+/** Sous ce seuil (en cartes), l'IA prépare à l'avance les cartes des jours suivants. */
+const DAILY_LOW = 20;
+
+/** Prompts de génération de chaque app (copiés depuis leur code : même qualité de cartes). */
+const DAILY_PROMPTS = {"r1": {"system": "Tu es un lexicographe francophone et un excellent pédagogue : tu sais expliquer les mots les plus rares avec des mots d'enfant.\nTu écris un français impeccable, précis et naturel.\nTu réponds TOUJOURS par un unique objet JSON valide, sans texte avant ni après, sans bloc de code.", "user": "Propose 12 carte(s) de vocabulaire français.\n\nTypes acceptés : mots simples (un seul mot) ; expressions et locutions de plusieurs mots (ex. « à brûle-pourpoint », « tirer les marrons du feu »). Varie les types.\nNiveaux acceptés : courant, soutenu, litteraire, rare.\n- \"courant\" : connu de la plupart des locuteurs, mais pas banal.\n- \"soutenu\" : vocabulaire choisi, écrit soigné, discours formel.\n- \"litteraire\" : surtout présent en littérature, rare à l'oral.\n- \"rare\" : peu usité, précieux ou vieilli, mais toujours compréhensible et utile à connaître.\nLe niveau décrit le MOT, jamais son explication : l'explication est toujours simple.\nThème libre : varie les domaines.\n\nChoisis des termes INTÉRESSANTS, utiles et non banals, qui enrichissent réellement le vocabulaire d'un adulte cultivé.\nTermes DÉJÀ connus, à ne JAMAIS proposer (ni variante orthographique) :\n__RHETOR_CONNUS__\n\nCLARTÉ ABSOLUE (règle prioritaire) : la définition et les exemples doivent être compris par un enfant de 7 ans.\n- Mots simples et courants, phrases courtes, une seule idée par phrase.\n- Aucun mot plus difficile que le terme expliqué ; ni jargon, ni tournure savante, ni abréviation.\n- Pas de définition « en cascade » qui renvoie à un autre mot compliqué (interdit : « pusillanime : qui manque de magnanimité »).\n- Les exemples montrent une scène concrète de la vie de tous les jours, qu'un enfant peut imaginer.\n- Même pour un mot rare ou littéraire, c'est le MOT qui est difficile, jamais son explication.\n  Exemple attendu — « pusillanime » : « Qui a peur de tout et n'ose rien faire. » ; exemple : « Trop pusillanime, Léo n'a jamais osé lever la main en classe. »\n\nRègles de qualité :\n1. Définition : courte, exacte, qui ne répète JAMAIS le terme ni un mot de sa famille. Va à l'essentiel.\n2. Exemples : 2 phrase(s) naturelle(s), courte(s) et variée(s), qui MONTRENT le sens en contexte. Le terme y figure TEL QUEL ou correctement conjugué/accordé (au moins un exemple contient le terme exactement sous sa forme de base, pour un exercice « phrase à trou »). Interdit : phrases creuses du type « Ce mot est difficile » ou « Il a utilisé le mot X ».\n3. Expression idiomatique : donner le sens FIGURÉ (jamais la lecture littérale) et un exemple d'emploi réel.\n4. \"pos\" : classe grammaticale abrégée à la française (ex. « nom masc. », « adj. », « verbe », « loc. verb. », « loc. adv. »).\n5. \"distractors\" : exactement 3 FAUSSES définitions plausibles, écrites aussi simplement que la vraie (même longueur, même ton), pour que la bonne réponse ne se repère pas à sa simplicité. Ni absurdes, ni trop proches de la vérité : aucune ne doit pouvoir être jugée correcte. Elles ne contiennent pas le terme.\n6. \"termDistractors\" : exactement 3 mots ou expressions français RÉELS, de même nature et de forme ou de niveau voisins, qui pourraient tromper, mais dont le sens ne correspond PAS à la définition. Jamais un synonyme du terme.\n7. \"synonyms\" : jusqu'à 5 vrais synonymes dans le sens de la définition (pour une expression : expressions ou mots équivalents), du plus proche au plus lointain. \"antonyms\" : jusqu'à 5 vrais contraires, du plus net au plus lointain ; liste plus courte, voire vide, s'il n'en existe pas. Jamais de mot approximatif pour remplir.\n8. N'invente jamais un mot ni un sens. Ne donne ni registre ni étymologie.\n\nLongueurs MAXIMALES à respecter strictement (espaces compris) :\n- terme : 50 caractères ;\n- définition : 140 caractères ;\n- chaque exemple : 120 caractères, et exactement 2 exemple(s) ;\n- synonymes (\"synonyms\") : 5 au plus, seulement de vrais synonymes, du plus proche au plus lointain ;\n- contraires (\"antonyms\") : 5 au plus, seulement de vrais contraires (liste plus courte, voire vide, s'il n'en existe pas) ;\n- chaque fausse définition (distractors) : 140 caractères, de longueur proche de la vraie ;\n- chaque mot piège (termDistractors) : 50 caractères.\nPréfère toujours la formulation la plus courte et la plus claire.\n\nSchéma JSON exact attendu :\n{\n  \"cards\": [\n    {\n      \"kind\": \"mot\" | \"expression\",\n      \"term\": \"string\",\n      \"pos\": \"string\",\n      \"level\": \"courant\" | \"soutenu\" | \"litteraire\" | \"rare\",\n      \"definition\": \"string\",\n      \"examples\": [\"string\", \"string\"],\n      \"synonyms\": [\"string\"],\n      \"antonyms\": [\"string\"],\n      \"distractors\": [\"string\", \"string\", \"string\"],\n      \"termDistractors\": [\"string\", \"string\", \"string\"]\n    }\n  ]\n}", "temperature": 0.95, "maxTokens": 9000}, "r2": {"system": "Tu es un lexicographe francophone et un professeur d'élégance verbale : tu aides à remplacer les mots de tous les jours, familiers, argotiques ou vulgaires, par des façons plus soignées et plus élégantes de dire la même chose.\nLes mots vulgaires ou grossiers sont un sujet d'étude : tu les traites calmement, sans jugement ni censure, pour proposer mieux. Tu n'ajoutes jamais d'insulte visant une personne ou un groupe.\nTu écris un français impeccable, précis et naturel.\nTu réponds TOUJOURS par un unique objet JSON valide, sans texte avant ni après, sans bloc de code.", "user": "Propose 12 carte(s) « Mieux dire » : pour chaque carte, un mot ou une phrase de tous les jours (le terme de départ) et des façons plus élégantes de dire la même chose.\n\nTypes de terme de départ acceptés : mots de tous les jours (un seul mot, ex. « manger », « bosser », « truc ») ; phrases et tournures de tous les jours (plusieurs mots, ex. « j’en ai marre », « ça me saoule », « se casser ») ; pièges du français (cartes \"piege\" : une faute courante à éviter, voir les règles des cartes « piège »). Varie les types.\nRegistres de départ acceptés : courant, familier, argot, vulgaire (les pièges sont toujours \"courant\").\nThème libre : varie les situations de la vie (travail, émotions, repas, argent, fatigue, disputes…).\n\nChoisis des termes de départ VRAIMENT employés au quotidien, ceux qu'on a envie de remplacer pour mieux s'exprimer (à l'écrit, au travail, en public).\nTermes de départ DÉJÀ connus, à ne JAMAIS reproposer (ni variante) :\n__RHETOR_CONNUS__\n\nCLARTÉ (règle prioritaire) : le sens (\"definition\") et les exemples se comprennent immédiatement.\n- Mots simples, phrases courtes, une seule idée par phrase, scènes concrètes de la vie de tous les jours.\n- C'est la façon de dire qui s'élève, jamais l'explication.\n\nRègles de qualité :\n1. \"term\" : le mot ou la phrase de TOUS LES JOURS, tel qu'on le dit vraiment (verbe à l'infinitif, phrase à la première personne si c'en est une, ex. « j'en ai marre »). Minuscule initiale.\n2. \"level\" : registre de ce mot de départ.\nRegistre du MOT DE DÉPART (\"level\") :\n- \"courant\" : mot de tous les jours, neutre mais plat (ex. « manger », « dire », « beaucoup »).\n- \"familier\" : relâché, oral (ex. « bosser », « un truc », « j'en ai marre »).\n- \"argot\" : argot ou verlan (ex. « bouffer », « un keum », « se barrer »).\n- \"vulgaire\" : grossier ou cru (ex. « chier », « foutre le camp »).\n3. \"definition\" : le SENS, en une phrase courte et neutre, qui ne répète pas le terme (ex. « manger » → « Prendre de la nourriture. »).\n4. \"synonyms\" : les MOTS ÉLÉGANTS qui disent la même chose (un mot chacun, ou un mot composé / verbe pronominal comme « se sustenter »). Plus soignés que le terme, réellement employés à l'écrit soigné ou à l'oral soutenu, du plus usuel au plus recherché. Même sens, même nature grammaticale (un verbe → des verbes à l'infinitif). Jamais plus familier que le terme, jamais un mot inventé ou ridicule de préciosité. Si une nuance compte, choisis le sens le plus courant du terme.\n5. \"expressions\" : des EXPRESSIONS ÉLÉGANTES de plusieurs mots qui disent la même chose (ex. « manger » → « passer à table », « prendre son repas », « se mettre à table »). Différentes des mots élégants, naturelles, jamais vulgaires.\n6. \"examples\" : 2 phrase(s) courte(s) qui montrent la version élégante EN SITUATION : chacune emploie UN des mots ou expressions élégants, tel quel ou correctement conjugué/accordé. Le premier exemple contient le PREMIER mot élégant exactement sous la forme donnée dans \"synonyms\" (pour un exercice « phrase à compléter »). N'y mets jamais le terme de départ.\n7. \"pos\" : classe grammaticale abrégée à la française du terme (ex. « verbe », « nom masc. », « adj. », « loc. verb. », « phrase »).\n8. \"distractors\" : exactement 3 FAUX SENS plausibles, écrits aussi simplement que le vrai (même longueur, même ton). Aucun ne doit pouvoir être jugé correct. Ils ne contiennent pas le terme.\n9. \"termDistractors\" : exactement 3 mots ou expressions ÉLÉGANTS et RÉELS, de même nature que les mots élégants, qui pourraient tromper mais ne veulent PAS dire la même chose que le terme (ex. pour « manger » : « s'enquérir », « se prélasser », « deviser »). Jamais un synonyme du terme.\n10. \"masked\" : SEULEMENT si \"level\" vaut \"vulgaire\" : le terme recopié avec les lettres intérieures du ou des mots grossiers remplacées par des astérisques, première et dernière lettre gardées (ex. « foutre le camp » → « f****e le camp »). Sinon, omets ce champ.\n11. N'invente jamais un mot ni un sens.\n\nCARTES « PIÈGE » (\"kind\": \"piege\") : une faute de français courante et remarquée, à éviter. Les champs changent de sens :\n- \"category\" : \"pleonasme\" (idée répétée : « monter en haut »), \"anglicisme\" (calque de l'anglais : « faire du sens »), \"accord\" (accord ou conjugaison fautifs : « si j'aurais su », « les fleurs que j'ai cueilli »), \"confusion\" (formes confondues : « près / prêt », « quand / quant »), \"tournure\" (construction fautive : « malgré que », « se rappeler de », « pallier à »).\n- \"term\" : la forme À ÉVITER, telle qu'on l'entend vraiment (ex. « Si j'aurais su… », « au jour d'aujourd'hui »).\n- \"synonyms\" : la ou les formes CORRECTES à dire à la place (1 à 3, la plus naturelle d'abord ; ex. « si j'avais su », « aujourd'hui », « à ce jour »).\n- \"expressions\" : liste vide.\n- \"definition\" : LE TRUC POUR RETENIR, en une phrase très courte et concrète (ex. « Pas de conditionnel après « si ». », « « Aujourd'hui » contient déjà le jour. »).\n- \"examples\" : phrases courtes et CORRECTES ; le premier contient le premier élément de \"synonyms\" exactement.\n- \"distractors\" : 3 FAUX trucs plausibles (mauvaises explications de la règle).\n- \"termDistractors\" : 3 autres formes FAUTIVES ou maladroites, proches de la bonne, qui pourraient tromper (jamais correctes).\n- \"level\" : \"courant\" ; \"pos\" : la catégorie en clair (ex. « pléonasme ») ; pas de \"masked\".\nStyle : bref et net, comme une fiche mémo. Uniquement des fautes réellement fréquentes, avec une correction sûre.\n\nLongueurs MAXIMALES à respecter strictement (espaces compris) :\n- terme : 50 caractères ;\n- définition : 140 caractères ;\n- chaque exemple : 120 caractères, et exactement 2 exemple(s) ;\n- mots élégants (synonyms) : exactement 4 ;\n- expressions élégantes (expressions) : exactement 3, de 60 caractères au plus chacune ;\n- chaque faux sens (distractors) : 140 caractères, de longueur proche du vrai ;\n- chaque mot piège (termDistractors) : 50 caractères.\nPréfère toujours la formulation la plus courte et la plus claire.\n\nSchéma JSON exact attendu :\n{\n  \"cards\": [\n    {\n      \"kind\": \"mot\" | \"expression\" | \"piege\",\n      \"category\": \"pleonasme\" | \"anglicisme\" | \"accord\" | \"confusion\" | \"tournure\" (seulement si piege),\n      \"term\": \"string\",\n      \"pos\": \"string\",\n      \"level\": \"courant\" | \"familier\" | \"argot\" | \"vulgaire\",\n      \"definition\": \"string\",\n      \"synonyms\": [\"string\", \"string\", \"string\", \"string\"],\n      \"expressions\": [\"string\", \"string\", \"string\"],\n      \"examples\": [\"string\", \"string\"],\n      \"distractors\": [\"string\", \"string\", \"string\"],\n      \"termDistractors\": [\"string\", \"string\", \"string\"],\n      \"masked\": \"string (seulement si vulgaire)\"\n    }\n  ]\n}", "temperature": 0.95, "maxTokens": 9000}, "r3": {"system": "Tu es un spécialiste de l'art oratoire et de la langue française : professeur de rhétorique, plume de discours et grand lecteur.\nTu connais les citations célèbres, leurs vrais auteurs, les œuvres d'où elles viennent et les grands discours où elles ont servi, ainsi que les connecteurs et tournures qui structurent un discours.\nTu es rigoureux sur les sources : tu préfères dire que l'auteur est incertain plutôt que d'inventer.\nTu écris un français impeccable, précis et naturel.\nTu réponds TOUJOURS par un unique objet JSON valide, sans texte avant ni après, sans bloc de code.", "user": "Propose 12 carte(s) pour enrichir un discours en français.\n\nTypes acceptés : formules sans auteur : connecteurs logiques, tournures et locutions utiles à l’oral (ex. « en dépit de », « au gré de », « à l’instar de ») ; citations réelles et attestées (auteurs, livres, discours célèbres). Varie les types.\n- \"citation\" : une phrase d'un auteur, d'un livre, d'un discours ou d'un personnage historique, connue et réellement attestée.\n- \"formule\" : une tournure, un connecteur logique ou une locution utile dans un discours (« en dépit de », « au gré de », « à l'instar de », « aux grands maux les grands remèdes »…). Pas d'auteur.\n- \"technique\" : une capsule mémo de prise de parole, pour réagir dans une situation précise (voir les règles des cartes « technique »). Pas d'auteur.\nTons acceptés : courant, soutenu, solennel, litteraire.\n- \"courant\" : se dit dans presque tous les discours, même simples.\n- \"soutenu\" : discours soigné, réunion, présentation professionnelle.\n- \"solennel\" : cérémonie, hommage, discours officiel.\n- \"litteraire\" : tournure ou citation savante, d'allure écrite.\nLe ton décrit la PHRASE, jamais son explication : l'explication reste simple.\nThème libre : varie les moments du discours (ouvrir, enchaîner, contredire, conclure…) et les occasions.\n\nChoisis des phrases VRAIMENT UTILES à l'oral, belles et percutantes, que l'on peut placer naturellement dans un vrai discours. Évite les banalités.\nPhrases DÉJÀ connues, à ne JAMAIS proposer (ni variante) :\n__RHETOR_CONNUS__\n\nVÉRITÉ DES SOURCES (règle absolue) :\n- Ne donne QUE des citations réellement attestées, recopiées fidèlement. N'invente jamais une citation, ni une variante « plus jolie ».\n- \"author\" : le vrai auteur, seulement si l'attribution est sûre et reconnue. Si la citation est attribuée à plusieurs personnes, d'origine populaire ou douteuse, écris exactement « Auteur inédit ». N'attribue jamais une phrase à une célébrité par facilité.\n- \"work\" : l'œuvre, le discours ou la source précise (avec l'année si tu la connais), UNIQUEMENT si tu en es sûr. Sinon, n'écris pas ce champ.\n- \"anecdote\" : seulement un fait historique réel et connu (qui, où, quand, pourquoi la phrase a marqué). Jamais d'anecdote inventée ou embellie. S'il n'y en a pas de sûre, n'écris pas ce champ.\n- Une formule n'a ni \"author\" ni \"work\".\n- En cas de doute sur un fait, abstiens-toi : un champ vide vaut mieux qu'une erreur.\n\nCLARTÉ ET BRIÈVETÉ (style fiche mémo) : le sens, le contexte et les exemples sont compris par tout le monde et se lisent d'un coup d'œil.\n- Mots simples, phrases courtes, une seule idée par phrase ; ni jargon ni abréviation, aucun remplissage.\n- Va à l'essentiel : la phrase la plus courte qui dit tout.\n- C'est la phrase à retenir qui peut être savante, jamais son explication.\n\nRègles de qualité :\n1. \"term\" : la phrase à retenir, exactement comme on la dit (la citation entre guillemets français « » ; une formule sans guillemets).\n2. \"definition\" (le sens) : ce que la phrase veut dire et l'idée qu'elle fait passer, en une ou deux phrases. Pour une formule : son sens et sa nuance (ex. « en dépit de » : malgré, avec une idée d'obstacle surmonté).\n3. \"context\" : quand et dans quel type de discours l'employer (ex. « Pour ouvrir un discours de remise de diplômes, quand on veut parler d'avenir. »).\n4. \"examples\" : 2 phrase(s) de discours naturelle(s) et concrète(s), où la phrase est employée TELLE QUELLE (pour une citation : introduite comme on le ferait à l'oral, ex. « Comme le disait Saint-Exupéry, … »). Au moins un exemple contient la phrase exactement, pour un exercice « phrase à trou ». Interdit : exemples creux.\n5. \"functions\" : 1 à 3 moments du discours où la phrase sert, parmi :\n- \"ouvrir\" : ouvrir un discours, capter l’attention, poser le sujet\n- \"presenter\" : présenter quelqu’un, lui rendre hommage, faire son portrait\n- \"enchainer\" : enchaîner deux idées, faire une transition\n- \"illustrer\" : illustrer une idée par une image ou un exemple\n- \"renforcer\" : aller dans le même sens, appuyer un argument\n- \"nuancer\" : nuancer, concéder, apporter une réserve\n- \"contredire\" : contredire, objecter, réfuter avec tact\n- \"emouvoir\" : émouvoir, toucher, inspirer\n- \"conclure\" : conclure, résumer, laisser une phrase qui marque\n6. \"synonyms\" : variantes ou formules proches de même sens (facultatif ; vide pour une citation).\n7. \"distractors\" : exactement 3 FAUX sens plausibles, de même longueur et de même ton que le vrai, ni absurdes ni trop proches : aucun ne doit pouvoir être jugé correct.\n8. \"termDistractors\" : exactement 3 AUTRES phrases réelles du même genre (autres citations ou formules de même allure), dont le sens ne correspond PAS au sens donné. Jamais une variante de la bonne réponse.\n\nCARTES « TECHNIQUE » (\"kind\": \"technique\") : une capsule mémo de prise de parole, très brève. Les champs changent de sens :\n- \"term\" : la SITUATION, vécue à la première personne, en quelques mots (ex. « Parler à l'improviste », « Un mot m'échappe », « On me pique », « Faire un reproche », « Me présenter en 30 s », « Mes idées s'enchaînent mal », « Je remplis les silences »).\n- \"reflex\" : le RÉFLEXE en un seul verbe à l'infinitif (ex. « Structurer », « Contourner », « Retourner », « Cadrer », « Intriguer », « Relier », « Épurer »).\n- \"definition\" : la CLÉ, une formule courte et mémorisable de 2 à 6 mots (ex. « Avis, raison, exemple », « Le définir sans le nommer », « Reprendre son mot en question », « Fait, impact, attente », « Base, relief, moteur », « Une pause plutôt qu'un tic »).\n- \"examples\" : 2 à 3 exemples TRÈS courts qui appliquent la clé, chacun préfixé par l'étape quand la clé en a (ex. « Avis : « Je suis plutôt favorable au télétravail. » », « Raison : « Ça me rend plus productif. » ») ou sous la forme « réplique → réponse » (ex. « « Tu manques d'ambition. » → « Depuis quand être réaliste, c'est manquer d'ambition ? » »).\n- \"context\" : une phrase courte qui dit quand s'en servir.\n- \"functions\" : 1 à 2 moments du discours concernés.\n- \"distractors\" : 3 FAUSSES clés plausibles, de même forme et de même longueur que la vraie.\n- \"termDistractors\" : 3 AUTRES situations de prise de parole, de même forme, auxquelles cette clé ne répond pas.\n- Ni \"author\", ni \"work\", ni \"anecdote\", ni \"synonyms\". \"level\" : \"courant\" ou \"soutenu\".\nDes techniques concrètes, éprouvées et applicables tout de suite, comme dans une fiche de formateur en prise de parole.\n\nLongueurs MAXIMALES à respecter strictement (espaces compris) :\n- phrase (term) : 180 caractères ;\n- sens (definition) : 200 caractères ;\n- contexte (context) : 200 caractères ;\n- anecdote : 400 caractères ;\n- chaque exemple : 180 caractères, et exactement 2 exemple(s) (technique : 2 ou 3, une par étape de la clé) ;\n- variantes (synonyms) : 2 au plus ;\n- chaque faux sens (distractors) : 200 caractères, de longueur proche de la vraie ;\n- chaque phrase piège (termDistractors) : 180 caractères.\nPréfère toujours la formulation la plus courte et la plus claire.\n\nSchéma JSON exact attendu :\n{\n  \"cards\": [\n    {\n      \"kind\": \"citation\" | \"formule\" | \"technique\",\n      \"reflex\": \"string (seulement si technique)\",\n      \"term\": \"string\",\n      \"level\": \"courant\" | \"soutenu\" | \"solennel\" | \"litteraire\",\n      \"definition\": \"string\",\n      \"context\": \"string\",\n      \"examples\": [\"string\", \"string\"],\n      \"functions\": [\"ouvrir\" | \"presenter\" | \"enchainer\" | \"illustrer\" | \"renforcer\" | \"nuancer\" | \"contredire\" | \"emouvoir\" | \"conclure\"],\n      \"author\": \"string (citations : vrai auteur, ou « Auteur inédit »)\",\n      \"work\": \"string (seulement si sûr)\",\n      \"anecdote\": \"string (seulement si fait réel et sûr)\",\n      \"synonyms\": [\"string\"],\n      \"distractors\": [\"string\", \"string\", \"string\"],\n      \"termDistractors\": [\"string\", \"string\", \"string\"]\n    }\n  ]\n}", "temperature": 0.8, "maxTokens": 10000}};
+
+const normTerm = (t) =>
+  String(t ?? '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+
+/** Champs de contenu seulement (rien de personnel : ni révisions, ni dossiers…). */
+const PRIVATE_FIELDS = ['id', 'srs', 'stats', 'createdAt', 'updatedAt', 'favorite', 'tags', 'folderId', 'pendingCompletion', 'builtin', 'videoRef', 'source', 'dailyKey'];
+function contentOf(card) {
+  const out = {};
+  for (const [k, v] of Object.entries(card ?? {})) if (!PRIVATE_FIELDS.includes(k)) out[k] = v;
+  return out;
+}
+
+async function chatJSON(env, system, user, maxTokens = 12_000) {
+  let last = 'IA indisponible';
+  for (const u of chatUpstreams(env)) {
+    try {
+      const res = await fetch(u.url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${u.key}` },
+        body: JSON.stringify({
+          model: u.model,
+          messages: [
+            { role: 'system', content: system },
+            { role: 'user', content: user },
+          ],
+          temperature: 0.9,
+          max_tokens: maxTokens,
+          response_format: { type: 'json_object' },
+          ...(u.gemini ? {} : /gpt-oss/.test(u.model) ? { reasoning_effort: 'low' } : {}),
+        }),
+        signal: AbortSignal.timeout(28_000),
+      });
+      if (!res.ok) {
+        last = `${u.model} ${res.status}`;
+        continue;
+      }
+      const data = await res.json();
+      const text = String(data.choices?.[0]?.message?.content ?? '')
+        .replace(/^\s*```(?:json)?/i, '')
+        .replace(/```\s*$/, '')
+        .trim();
+      return JSON.parse(text);
+    } catch (e) {
+      last = String(e?.message ?? e);
+    }
+  }
+  throw new Error(last);
+}
+
+/** L'IA prépare des cartes nouvelles (jamais envoyées) et les place dans la file. */
+async function fillDailyQueue(env, app, minCount = 12) {
+  const db = env.DB;
+  const lockKey = `daily_fill_${app}`;
+  const now = Date.now();
+  const lock = Number((await db.prepare(`SELECT v FROM meta WHERE k=?`).bind(lockKey).first())?.v ?? 0);
+  if (now - lock < 50_000) return 0;
+  await db.prepare(`INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)`).bind(lockKey, String(now)).run();
+  try {
+    const tpl = DAILY_PROMPTS[app];
+    const known = (
+      await db.prepare(`SELECT term FROM daily_terms WHERE app=? ORDER BY rowid DESC LIMIT 400`).bind(app).all()
+    ).results.map((r) => r.term);
+    const user = tpl.user
+      .replace(/Propose \d+ carte\(s\)/, `Propose ${Math.max(minCount, 10)} carte(s)`)
+      .replace('__RHETOR_CONNUS__', known.length ? known.join(' | ') : '(aucun)');
+    const data = await chatJSON(env, tpl.system, user, tpl.maxTokens ?? 12_000);
+    const cards = Array.isArray(data?.cards) ? data.cards : [];
+    let added = 0;
+    for (const c of cards) {
+      const term = normTerm(c?.term);
+      if (!term || typeof c?.definition !== 'string' || !c.definition.trim()) continue;
+      const ins = await db.prepare(`INSERT OR IGNORE INTO daily_terms (app, term) VALUES (?, ?)`).bind(app, term).run();
+      if (ins.meta.changes !== 1) continue;
+      await db
+        .prepare(`INSERT INTO daily_queue (app, term, card, source, added_at, added_by) VALUES (?, ?, ?, 'ia', ?, 'IA')`)
+        .bind(app, term, JSON.stringify(contentOf(c)), Date.now())
+        .run();
+      added += 1;
+    }
+    return added;
+  } finally {
+    await db.prepare(`DELETE FROM meta WHERE k=?`).bind(lockKey).run();
+  }
+}
+
+const QUEUE_ORDER = `ORDER BY CASE source WHEN 'equipe' THEN 0 ELSE 1 END, id`;
+
+async function queueCount(db, app) {
+  const r = await db
+    .prepare(`SELECT COUNT(*) AS n, COALESCE(SUM(source='equipe'), 0) AS team FROM daily_queue WHERE app=?`)
+    .bind(app)
+    .first();
+  return { n: r?.n ?? 0, team: r?.team ?? 0 };
+}
+
+/** Les 10 cartes du jour d'une app : prises dans la file (équipe d'abord), sinon préparées par l'IA. */
+async function dailyCards(ctx, app, day) {
+  const db = ctx.env.DB;
+  const sent = await db.prepare(`SELECT cards FROM daily_sent WHERE day=? AND app=?`).bind(day, app).first();
+  if (sent) return JSON.parse(sent.cards);
+  let rows = (
+    await db.prepare(`SELECT id, card, source FROM daily_queue WHERE app=? ${QUEUE_ORDER} LIMIT ?`).bind(app, DAILY_COUNT).all()
+  ).results;
+  if (rows.length < DAILY_COUNT) {
+    await fillDailyQueue(ctx.env, app, DAILY_COUNT + 2).catch(() => 0);
+    rows = (
+      await db.prepare(`SELECT id, card, source FROM daily_queue WHERE app=? ${QUEUE_ORDER} LIMIT ?`).bind(app, DAILY_COUNT).all()
+    ).results;
+  }
+  if (!rows.length) return [];
+  const cards = rows.map((r) => ({ ...JSON.parse(r.card), origin: r.source }));
+  const team = rows.filter((r) => r.source === 'equipe').length;
+  const ins = await db
+    .prepare(`INSERT OR IGNORE INTO daily_sent (day, app, cards, team, ia, sent_at) VALUES (?, ?, ?, ?, ?, ?)`)
+    .bind(day, app, JSON.stringify(cards), team, rows.length - team, Date.now())
+    .run();
+  if (ins.meta.changes === 1)
+    await db.prepare(`DELETE FROM daily_queue WHERE id IN (${rows.map(() => '?').join(',')})`).bind(...rows.map((r) => r.id)).run();
+  else return JSON.parse((await db.prepare(`SELECT cards FROM daily_sent WHERE day=? AND app=?`).bind(day, app).first()).cards);
+  // La file s'amenuise : l'IA prépare la suite en arrière-plan.
+  if ((await queueCount(db, app)).n < DAILY_LOW) ctx.waitUntil(fillDailyQueue(ctx.env, app).catch(() => 0));
+  return cards;
+}
+
 // ─── Routes ─────────────────────────────────────────────────────────────────
 
 async function body(request) {
@@ -1069,6 +1235,108 @@ const routes = {
       .bind(user.uid, owner.uid, Date.now())
       .run();
     return { ok: true };
+  },
+
+  /** Mon quota d'IA du jour (IA de l'équipe). */
+  'GET ai/quota': async (ctx, user) => {
+    const used = await quotaUsed(ctx.env.DB, user.uid, dayKey());
+    const show = ['cards', 'oral', 'useit'];
+    return {
+      premium: !!user.active,
+      quota: Object.fromEntries(show.map((k) => [k, { used: used[k] ?? 0, limit: AI_LIMITS[k] }])),
+    };
+  },
+
+  /** Les 10 cartes du jour de l'app (les mêmes pour tout le monde, sans IA côté appareil). */
+  'GET daily': async (ctx, user, request) => {
+    const app = appOf(new URL(request.url).searchParams.get('app'));
+    const day = dayKey();
+    return { day, cards: await dailyCards(ctx, app, day) };
+  },
+
+  /** Équipe : file d'attente, historique et alertes des cartes du jour. */
+  'GET admin/daily': async (ctx, user, request) => {
+    requireEditor(user);
+    const app = appOf(new URL(request.url).searchParams.get('app'));
+    const db = ctx.env.DB;
+    const today = dayKey();
+    const [queue, history, sentToday] = await Promise.all([
+      db.prepare(`SELECT id, card, source, added_at, added_by FROM daily_queue WHERE app=? ${QUEUE_ORDER} LIMIT 500`).bind(app).all(),
+      db.prepare(`SELECT day, cards, team, ia, sent_at FROM daily_sent WHERE app=? ORDER BY day DESC LIMIT 60`).bind(app).all(),
+      db.prepare(`SELECT 1 FROM daily_sent WHERE app=? AND day=?`).bind(app, today).first(),
+    ]);
+    const { n, team } = await queueCount(db, app);
+    const last = history.results[0];
+    return {
+      today,
+      sentToday: !!sentToday,
+      count: n,
+      team,
+      daysLeft: Math.floor(n / DAILY_COUNT),
+      teamDaysLeft: Math.floor(team / DAILY_COUNT),
+      relay: !!last && last.ia > 0,
+      queue: queue.results.map((q) => ({ id: q.id, card: JSON.parse(q.card), source: q.source, addedAt: q.added_at, addedBy: q.added_by })),
+      history: history.results.map((h) => ({ day: h.day, team: h.team, ia: h.ia, cards: JSON.parse(h.cards) })),
+    };
+  },
+
+  /** Équipe : ajouter des cartes à la file (à la suite des cartes de l'équipe). */
+  'POST admin/daily/add': async (ctx, user, request) => {
+    requireEditor(user);
+    const b = await body(request);
+    const app = appOf(b.app);
+    const cards = Array.isArray(b.cards) ? b.cards.slice(0, 300) : [];
+    const db = ctx.env.DB;
+    let added = 0;
+    const skipped = [];
+    for (const c of cards) {
+      const term = normTerm(c?.term);
+      if (!term || typeof c?.definition !== 'string') continue;
+      const ins = await db.prepare(`INSERT OR IGNORE INTO daily_terms (app, term) VALUES (?, ?)`).bind(app, term).run();
+      if (ins.meta.changes !== 1) {
+        skipped.push(String(c.term));
+        continue;
+      }
+      await db
+        .prepare(`INSERT INTO daily_queue (app, term, card, source, added_at, added_by) VALUES (?, ?, ?, 'equipe', ?, ?)`)
+        .bind(app, term, JSON.stringify(contentOf(c)), Date.now(), user.email || user.name || 'équipe')
+        .run();
+      added += 1;
+    }
+    return { added, skipped };
+  },
+
+  /** Équipe : retirer des cartes de la file (le mot pourra revenir plus tard). */
+  'POST admin/daily/remove': async (ctx, user, request) => {
+    requireEditor(user);
+    const b = await body(request);
+    const app = appOf(b.app);
+    const ids = (Array.isArray(b.ids) ? b.ids : []).map(Number).filter(Number.isInteger).slice(0, 500);
+    if (!ids.length) return { removed: 0 };
+    const db = ctx.env.DB;
+    const marks = ids.map(() => '?').join(',');
+    const rows = (await db.prepare(`SELECT term FROM daily_queue WHERE app=? AND id IN (${marks})`).bind(app, ...ids).all()).results;
+    await db.prepare(`DELETE FROM daily_queue WHERE app=? AND id IN (${marks})`).bind(app, ...ids).run();
+    for (const r of rows) await db.prepare(`DELETE FROM daily_terms WHERE app=? AND term=?`).bind(app, r.term).run();
+    return { removed: rows.length };
+  },
+
+  /** Équipe : corriger une carte de la file avant son envoi. */
+  'POST admin/daily/update': async (ctx, user, request) => {
+    requireEditor(user);
+    const b = await body(request);
+    const app = appOf(b.app);
+    const id = Number(b.id);
+    if (!Number.isInteger(id) || typeof b.card?.term !== 'string') throw new HttpError(400, 'Carte invalide.');
+    await ctx.env.DB.prepare(`UPDATE daily_queue SET card=? WHERE app=? AND id=?`).bind(JSON.stringify(contentOf(b.card)), app, id).run();
+    return { ok: true };
+  },
+
+  /** Équipe : demander à l'IA de préparer 10 cartes de plus dans la file. */
+  'POST admin/daily/generate': async (ctx, user, request) => {
+    requireEditor(user);
+    const app = appOf((await body(request)).app);
+    return { added: await fillDailyQueue(ctx.env, app, 12) };
   },
 
   /** Mon nom de joueur, l'état de mes examens du jour et le compte à rebours. */
@@ -1545,10 +1813,14 @@ export async function onRequest(ctx) {
     if (path === 'push/tick') return json(request, { sent: await pushTick(ctx.env) });
     ctx.waitUntil(maybeTick(ctx).catch(() => undefined));
     const user = await authenticate(request);
-    if (path === 'ai/v1/chat/completions' && request.method === 'POST')
-      return await aiChat(ctx, user, request);
-    if (path.startsWith('ai/gemini/') && request.method === 'POST')
-      return await aiGemini(ctx, user, request, path.slice('ai/gemini/'.length));
+    // ai/v1[/k/<type>/<coût>]/chat/completions : le type et le coût servent au quota du jour.
+    const chat = /^ai\/v1(?:\/k\/(\w+)\/(\d+))?\/chat\/completions$/.exec(path);
+    if (chat && request.method === 'POST') return await aiChat(ctx, user, request, chat[1] ?? 'bg', Number(chat[2] ?? 1));
+    const gem = /^ai\/gemini\/([\w.-]+)$/.exec(path);
+    if (gem && request.method === 'POST') {
+      const qs = new URL(request.url).searchParams;
+      return await aiGemini(ctx, user, request, gem[1], qs.get('k') ?? 'video', Number(qs.get('c') ?? 1));
+    }
     if (!handler) throw new HttpError(404, 'Introuvable.');
     return json(request, await handler(ctx, user, request));
   } catch (e) {
