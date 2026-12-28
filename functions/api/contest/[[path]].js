@@ -1,4 +1,4 @@
-// Concours mondial Rhetor (Cloudflare Pages Function, servie sur /api/contest/*).
+// Concours général Rhetor (Cloudflare Pages Function, servie sur /api/contest/*).
 //
 // - Un examen par jour et par app (r1, r2, r3), le même pour tout le monde, créé par l'IA
 //   au premier passage de la journée (heure du Bénin) puis gardé dans la base D1.
@@ -10,16 +10,16 @@
 // Liaisons Cloudflare nécessaires : base D1 « DB » ; secret GEMINI_KEYS (une ou plusieurs
 // clés Gemini séparées par des virgules) ; facultatif : GEMINI_MODEL.
 
-const PROJECT = 'rhetor-iii';
-const OWNERS = ['isidorehf@gmail.com'];
-const APPS = ['r1', 'r2', 'r3'];
-const SCOPES = [...APPS, 'all'];
+const PROJECT = "rhetor-iii";
+const OWNERS = ["isidorehf@gmail.com"];
+const APPS = ["r1", "r2", "r3"];
+const SCOPES = [...APPS, "all"];
 const ORIGINS = [
-  'https://rhetor-1.pages.dev',
-  'https://rhetor-2.pages.dev',
-  'https://rhetor-3.pages.dev',
-  'https://rhetor.pages.dev',
-  'https://rhetor-admin.pages.dev',
+  "https://rhetor-1.pages.dev",
+  "https://rhetor-2.pages.dev",
+  "https://rhetor-3.pages.dev",
+  "https://rhetor.pages.dev",
+  "https://rhetor-admin.pages.dev",
 ];
 const COUNT = 10; // questions par examen
 const TIME_MS = 20_000; // temps par question
@@ -31,7 +31,7 @@ const TZ_MS = 3_600_000; // Bénin : UTC+1, sans heure d'été
 
 // ─── Utilitaires ────────────────────────────────────────────────────────────
 
-const pad = (n) => String(n).padStart(2, '0');
+const pad = (n) => String(n).padStart(2, "0");
 function dayKey(t = Date.now()) {
   const d = new Date(t + TZ_MS);
   return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
@@ -41,14 +41,15 @@ const addDays = (key, n) => dayKey(dayStart(key) + n * 86_400_000 + 3_600_000);
 
 /** Premier et dernier jour d'une période contenant `key`. */
 function periodRange(period, key) {
-  if (period === 'day') return [key, key];
-  if (period === 'week') {
+  if (period === "day") return [key, key];
+  if (period === "week") {
     const dow = (new Date(`${key}T12:00:00Z`).getUTCDay() + 6) % 7; // lundi = 0
     const from = addDays(key, -dow);
     return [from, addDays(from, 6)];
   }
-  if (period === 'month') return [`${key.slice(0, 7)}-01`, `${key.slice(0, 7)}-31`];
-  return ['0000-00-00', '9999-99-99'];
+  if (period === "month")
+    return [`${key.slice(0, 7)}-01`, `${key.slice(0, 7)}-31`];
+  return ["0000-00-00", "9999-99-99"];
 }
 
 class HttpError extends Error {
@@ -60,14 +61,15 @@ class HttpError extends Error {
 }
 
 function corsHeaders(request) {
-  const origin = request.headers.get('Origin') ?? '';
-  const ok = ORIGINS.includes(origin) || /^http:\/\/localhost:\d+$/.test(origin);
+  const origin = request.headers.get("Origin") ?? "";
+  const ok =
+    ORIGINS.includes(origin) || /^http:\/\/localhost:\d+$/.test(origin);
   return {
-    'Access-Control-Allow-Origin': ok ? origin : ORIGINS[0],
-    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Authorization, Content-Type',
-    'Access-Control-Max-Age': '86400',
-    Vary: 'Origin',
+    "Access-Control-Allow-Origin": ok ? origin : ORIGINS[0],
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Authorization, Content-Type",
+    "Access-Control-Max-Age": "86400",
+    Vary: "Origin",
   };
 }
 
@@ -76,8 +78,8 @@ function json(request, data, status = 200) {
     status,
     headers: {
       ...corsHeaders(request),
-      'Content-Type': 'application/json; charset=utf-8',
-      'Cache-Control': 'no-store',
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
     },
   });
 }
@@ -89,61 +91,67 @@ let jwksUntil = 0;
 async function googleKeys() {
   if (jwks && Date.now() < jwksUntil) return jwks;
   const r = await fetch(
-    'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com',
+    "https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com",
   );
-  if (!r.ok) throw new HttpError(503, 'Vérification du compte impossible pour le moment.');
-  const age = /max-age=(\d+)/.exec(r.headers.get('Cache-Control') ?? '')?.[1];
+  if (!r.ok)
+    throw new HttpError(
+      503,
+      "Vérification du compte impossible pour le moment.",
+    );
+  const age = /max-age=(\d+)/.exec(r.headers.get("Cache-Control") ?? "")?.[1];
   jwks = (await r.json()).keys;
   jwksUntil = Date.now() + Math.min(Number(age ?? 3600), 21_600) * 1000;
   return jwks;
 }
 
 function b64urlBytes(s) {
-  const b = atob(s.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((s.length + 3) % 4));
+  const b = atob(
+    s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4),
+  );
   return Uint8Array.from(b, (c) => c.charCodeAt(0));
 }
 
 async function verifyToken(token) {
-  const parts = token.split('.');
-  if (parts.length !== 3) throw new HttpError(401, 'Connexion requise.');
+  const parts = token.split(".");
+  if (parts.length !== 3) throw new HttpError(401, "Connexion requise.");
   let header, payload;
   try {
     header = JSON.parse(new TextDecoder().decode(b64urlBytes(parts[0])));
     payload = JSON.parse(new TextDecoder().decode(b64urlBytes(parts[1])));
   } catch {
-    throw new HttpError(401, 'Connexion requise.');
+    throw new HttpError(401, "Connexion requise.");
   }
   const now = Date.now() / 1000;
   if (
-    header.alg !== 'RS256' ||
+    header.alg !== "RS256" ||
     payload.aud !== PROJECT ||
     payload.iss !== `https://securetoken.google.com/${PROJECT}` ||
     !payload.sub ||
     payload.exp < now - 30 ||
     payload.iat > now + 300
   )
-    throw new HttpError(401, 'Session expirée : reconnecte-toi.');
+    throw new HttpError(401, "Session expirée : reconnecte-toi.");
   const jwk = (await googleKeys()).find((k) => k.kid === header.kid);
-  if (!jwk) throw new HttpError(401, 'Session expirée : reconnecte-toi.');
+  if (!jwk) throw new HttpError(401, "Session expirée : reconnecte-toi.");
   const key = await crypto.subtle.importKey(
-    'jwk',
+    "jwk",
     jwk,
-    { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
     false,
-    ['verify'],
+    ["verify"],
   );
   const ok = await crypto.subtle.verify(
-    'RSASSA-PKCS1-v1_5',
+    "RSASSA-PKCS1-v1_5",
     key,
     b64urlBytes(parts[2]),
     new TextEncoder().encode(`${parts[0]}.${parts[1]}`),
   );
-  if (!ok) throw new HttpError(401, 'Connexion requise.');
+  if (!ok) throw new HttpError(401, "Connexion requise.");
   return {
     uid: payload.sub,
-    email: (payload.email ?? '').toLowerCase(),
+    email: (payload.email ?? "").toLowerCase(),
     verified: payload.email_verified === true,
-    name: typeof payload.name === 'string' ? payload.name : '',
+    name: typeof payload.name === "string" ? payload.name : "",
   };
 }
 
@@ -154,7 +162,11 @@ async function firestoreDoc(token, path) {
     { headers: { Authorization: `Bearer ${token}` } },
   );
   if (r.status === 404 || r.status === 403) return null;
-  if (!r.ok) throw new HttpError(503, 'Vérification de l’accès impossible pour le moment.');
+  if (!r.ok)
+    throw new HttpError(
+      503,
+      "Vérification de l’accès impossible pour le moment.",
+    );
   return r.json();
 }
 
@@ -171,13 +183,18 @@ async function isActive(token, user) {
   }
   const [acc, team] = await Promise.all([
     firestoreDoc(token, `access/${user.uid}`),
-    user.email ? firestoreDoc(token, `team/${encodeURIComponent(user.email)}`) : null,
+    user.email
+      ? firestoreDoc(token, `team/${encodeURIComponent(user.email)}`)
+      : null,
   ]);
   const end = acc?.fields?.until?.timestampValue;
-  user.editor = !!team && team?.fields?.perms?.mapValue?.fields?.series?.booleanValue === true;
+  user.editor =
+    !!team &&
+    team?.fields?.perms?.mapValue?.fields?.series?.booleanValue === true;
   const active =
     !!team ||
-    (acc?.fields?.active?.booleanValue === true && (!end || Date.parse(end) > Date.now()));
+    (acc?.fields?.active?.booleanValue === true &&
+      (!end || Date.parse(end) > Date.now()));
   accessCache.set(user.uid, {
     active,
     editor: user.editor,
@@ -187,8 +204,10 @@ async function isActive(token, user) {
 }
 
 async function authenticate(request) {
-  const token = /^Bearer\s+(.+)$/.exec(request.headers.get('Authorization') ?? '')?.[1];
-  if (!token) throw new HttpError(401, 'Connexion requise.');
+  const token = /^Bearer\s+(.+)$/.exec(
+    request.headers.get("Authorization") ?? "",
+  )?.[1];
+  if (!token) throw new HttpError(401, "Connexion requise.");
   const user = await verifyToken(token);
   user.active = await isActive(token, user);
   return user;
@@ -225,7 +244,9 @@ async function ensureSchema(db) {
   );
   // Colonne ajoutée après coup : qui a écrit l'examen (ia | equipe).
   try {
-    await db.prepare(`ALTER TABLE exams ADD COLUMN source TEXT DEFAULT 'ia'`).run();
+    await db
+      .prepare(`ALTER TABLE exams ADD COLUMN source TEXT DEFAULT 'ia'`)
+      .run();
   } catch {
     /* déjà là */
   }
@@ -244,7 +265,7 @@ Varie les types de questions : « Qui a dit : … ? » (uniquement des citations
 };
 
 function examPrompt(app, day) {
-  return `Tu prépares l'examen du jour (${day}) d'un concours mondial en français pour l'application ${THEMES[app]}
+  return `Tu prépares l'examen du jour (${day}) d'un concours général en français pour l'application ${THEMES[app]}
 
 Écris exactement ${COUNT} questions à choix multiples, de difficulté progressive (les 3 premières accessibles, les 3 dernières exigeantes), toutes différentes par leur thème.
 Règles strictes :
@@ -261,21 +282,25 @@ où "answer" est l'indice (0 à 3) de la bonne réponse dans "choices".`;
 
 function cleanExam(raw) {
   const text = String(raw)
-    .replace(/^\s*```(?:json)?/i, '')
-    .replace(/```\s*$/, '')
+    .replace(/^\s*```(?:json)?/i, "")
+    .replace(/```\s*$/, "")
     .trim();
   const data = JSON.parse(text);
   const list = Array.isArray(data?.questions) ? data.questions : [];
   const out = [];
   const seen = new Set();
   for (const it of list) {
-    const q = typeof it?.q === 'string' ? it.q.trim() : '';
+    const q = typeof it?.q === "string" ? it.q.trim() : "";
     const choices = Array.isArray(it?.choices)
-      ? it.choices.map((c) => String(c ?? '').trim()).filter(Boolean)
+      ? it.choices.map((c) => String(c ?? "").trim()).filter(Boolean)
       : [];
     const answer = Number(it?.answer);
     if (!q || q.length > 400 || seen.has(q.toLowerCase())) continue;
-    if (choices.length !== 4 || new Set(choices.map((c) => c.toLowerCase())).size !== 4) continue;
+    if (
+      choices.length !== 4 ||
+      new Set(choices.map((c) => c.toLowerCase())).size !== 4
+    )
+      continue;
     if (!Number.isInteger(answer) || answer < 0 || answer > 3) continue;
     if (choices.some((c) => c.length > 160)) continue;
     seen.add(q.toLowerCase());
@@ -285,23 +310,25 @@ function cleanExam(raw) {
       q,
       choices: order.map((i) => choices[i]),
       answer: order.indexOf(answer),
-      why: typeof it?.why === 'string' ? it.why.trim().slice(0, 300) : '',
+      why: typeof it?.why === "string" ? it.why.trim().slice(0, 300) : "",
     });
     if (out.length === COUNT) break;
   }
-  if (out.length < COUNT) throw new Error(`Examen incomplet (${out.length}/${COUNT})`);
+  if (out.length < COUNT)
+    throw new Error(`Examen incomplet (${out.length}/${COUNT})`);
   return out;
 }
 
 async function askGemini(env, prompt) {
-  const keys = String(env.GEMINI_KEYS ?? env.GEMINI_KEY ?? '')
+  const keys = String(env.GEMINI_KEYS ?? env.GEMINI_KEY ?? "")
     .split(/[\s,;]+/)
     .filter(Boolean);
-  if (!keys.length) throw new Error('Aucune clé Gemini configurée (GEMINI_KEYS).');
+  if (!keys.length)
+    throw new Error("Aucune clé Gemini configurée (GEMINI_KEYS).");
   // Flash-Lite : rapide (le serveur n'a qu'environ 30 s en arrière-plan) et assez bon ici.
-  const models = [env.GEMINI_MODEL || 'gemini-3.5-flash-lite'];
+  const models = [env.GEMINI_MODEL || "gemini-3.5-flash-lite"];
   const until = Date.now() + 27_000;
-  let last = 'échec';
+  let last = "échec";
   for (const model of models) {
     for (const key of keys.sort(() => Math.random() - 0.5)) {
       const budget = until - Date.now();
@@ -310,14 +337,17 @@ async function askGemini(env, prompt) {
         const r = await fetch(
           `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
           {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "x-goog-api-key": key,
+            },
             body: JSON.stringify({
-              contents: [{ role: 'user', parts: [{ text: prompt }] }],
+              contents: [{ role: "user", parts: [{ text: prompt }] }],
               generationConfig: {
-                responseMimeType: 'application/json',
+                responseMimeType: "application/json",
                 maxOutputTokens: 12_000,
-                thinkingConfig: { thinkingLevel: 'low' },
+                thinkingConfig: { thinkingLevel: "low" },
               },
             }),
             signal: AbortSignal.timeout(budget),
@@ -331,8 +361,8 @@ async function askGemini(env, prompt) {
         const text =
           data.candidates?.[0]?.content?.parts
             ?.filter((p) => !p.thought)
-            .map((p) => p.text ?? '')
-            .join('') ?? '';
+            .map((p) => p.text ?? "")
+            .join("") ?? "";
         return cleanExam(text);
       } catch (e) {
         last = `${model} ${e?.message ?? e}`;
@@ -347,12 +377,16 @@ async function generateExam(env, day, app) {
   try {
     const questions = await askGemini(env, examPrompt(app, day));
     await db
-      .prepare(`UPDATE exams SET status='ready', data=?, error=NULL WHERE day=? AND app=?`)
+      .prepare(
+        `UPDATE exams SET status='ready', data=?, error=NULL WHERE day=? AND app=?`,
+      )
       .bind(JSON.stringify(questions), day, app)
       .run();
   } catch (e) {
     await db
-      .prepare(`UPDATE exams SET status='failed', error=?, created_at=? WHERE day=? AND app=?`)
+      .prepare(
+        `UPDATE exams SET status='failed', error=?, created_at=? WHERE day=? AND app=?`,
+      )
       .bind(String(e?.message ?? e).slice(0, 300), Date.now(), day, app)
       .run();
   }
@@ -362,7 +396,10 @@ async function generateExam(env, day, app) {
 async function examOf(ctx, day, app) {
   const db = ctx.env.DB;
   const now = Date.now();
-  let row = await db.prepare(`SELECT * FROM exams WHERE day=? AND app=?`).bind(day, app).first();
+  let row = await db
+    .prepare(`SELECT * FROM exams WHERE day=? AND app=?`)
+    .bind(day, app)
+    .first();
   if (!row) {
     const ins = await db
       .prepare(
@@ -371,11 +408,11 @@ async function examOf(ctx, day, app) {
       .bind(day, app, now)
       .run();
     if (ins.meta.changes === 1) ctx.waitUntil(generateExam(ctx.env, day, app));
-    return { status: 'preparing' };
+    return { status: "preparing" };
   }
   const stale =
-    (row.status === 'generating' && now - row.created_at > 45_000) ||
-    (row.status === 'failed' && now - row.created_at > 60_000);
+    (row.status === "generating" && now - row.created_at > 45_000) ||
+    (row.status === "failed" && now - row.created_at > 60_000);
   if (stale) {
     const upd = await db
       .prepare(
@@ -384,10 +421,11 @@ async function examOf(ctx, day, app) {
       .bind(now, day, app, row.created_at)
       .run();
     if (upd.meta.changes === 1) ctx.waitUntil(generateExam(ctx.env, day, app));
-    return { status: 'preparing' };
+    return { status: "preparing" };
   }
-  if (row.status === 'ready') return { status: 'ready', questions: JSON.parse(row.data) };
-  return { status: 'preparing' };
+  if (row.status === "ready")
+    return { status: "ready", questions: JSON.parse(row.data) };
+  return { status: "preparing" };
 }
 
 /** Lance la préparation de l'examen d'un jour à venir s'il n'existe pas (sans attendre). */
@@ -407,22 +445,35 @@ function cleanTeamExam(list) {
   if (!Array.isArray(list) || list.length !== COUNT)
     throw new HttpError(400, `Il faut exactement ${COUNT} questions.`);
   return list.map((it, i) => {
-    const q = String(it?.q ?? '').trim();
-    const choices = Array.isArray(it?.choices) ? it.choices.map((c) => String(c ?? '').trim()) : [];
+    const q = String(it?.q ?? "").trim();
+    const choices = Array.isArray(it?.choices)
+      ? it.choices.map((c) => String(c ?? "").trim())
+      : [];
     const answer = Number(it?.answer);
     if (!q) throw new HttpError(400, `Question ${i + 1} : l'énoncé est vide.`);
     if (choices.length !== 4 || choices.some((c) => !c))
       throw new HttpError(400, `Question ${i + 1} : il faut 4 choix remplis.`);
     if (new Set(choices.map((c) => c.toLowerCase())).size !== 4)
-      throw new HttpError(400, `Question ${i + 1} : les 4 choix doivent être différents.`);
+      throw new HttpError(
+        400,
+        `Question ${i + 1} : les 4 choix doivent être différents.`,
+      );
     if (!Number.isInteger(answer) || answer < 0 || answer > 3)
       throw new HttpError(400, `Question ${i + 1} : indique la bonne réponse.`);
-    return { q, choices, answer, why: String(it?.why ?? '').trim().slice(0, 300) };
+    return {
+      q,
+      choices,
+      answer,
+      why: String(it?.why ?? "")
+        .trim()
+        .slice(0, 300),
+    };
   });
 }
 
 function requireEditor(user) {
-  if (!user.editor) throw new HttpError(403, 'Réservé à l’équipe (droit « séries »).');
+  if (!user.editor)
+    throw new HttpError(403, "Réservé à l’équipe (droit « séries »).");
 }
 
 async function attemptsCount(db, day, app) {
@@ -434,7 +485,9 @@ async function attemptsCount(db, day, app) {
 }
 
 const pointsFor = (ok, ms) =>
-  ok ? BASE_POINTS + Math.round(SPEED_POINTS * Math.max(0, 1 - ms / TIME_MS)) : 0;
+  ok
+    ? BASE_POINTS + Math.round(SPEED_POINTS * Math.max(0, 1 - ms / TIME_MS))
+    : 0;
 
 /** Question à montrer (sans la réponse). */
 const publicQuestion = (questions, i) => ({
@@ -448,7 +501,7 @@ const publicQuestion = (questions, i) => ({
  * (appli fermée, réseau coupé…) : chaque question non répondue compte comme ratée.
  */
 function catchUp(att, now) {
-  const answers = JSON.parse(att.answers || '[]');
+  const answers = JSON.parse(att.answers || "[]");
   let { cur, q_at, duration } = att;
   while (cur < COUNT && now > q_at + TIME_MS + GRACE_MS) {
     answers[cur] = { c: null, ok: false, ms: TIME_MS, p: 0 };
@@ -460,7 +513,7 @@ function catchUp(att, now) {
 }
 
 function summary(att, questions) {
-  const answers = JSON.parse(att.answers || '[]');
+  const answers = JSON.parse(att.answers || "[]");
   return {
     done: att.submitted_at != null,
     correct: att.correct,
@@ -508,10 +561,12 @@ async function finish(db, day, app, uid, s) {
 async function ranking(ctx, scope, from, to) {
   const cache = caches.default;
   const live = to >= dayKey();
-  const cacheKey = new Request(`https://cache.rhetor/rank/${scope}/${from}/${to}`);
+  const cacheKey = new Request(
+    `https://cache.rhetor/rank/${scope}/${from}/${to}`,
+  );
   const hit = await cache.match(cacheKey);
   if (hit) return hit.json();
-  const appFilter = scope === 'all' ? '' : 'AND a.app = ?3';
+  const appFilter = scope === "all" ? "" : "AND a.app = ?3";
   const stmt = ctx.env.DB.prepare(
     `SELECT a.uid AS uid, COALESCE(p.name, 'Joueur') AS name, SUM(a.score) AS total,
             SUM(a.correct) AS correct, COUNT(*) AS n, SUM(a.duration) AS dur
@@ -520,13 +575,15 @@ async function ranking(ctx, scope, from, to) {
       GROUP BY a.uid
       ORDER BY total DESC, dur ASC, MIN(a.submitted_at) ASC`,
   );
-  const res = await (scope === 'all' ? stmt.bind(from, to) : stmt.bind(from, to, scope)).all();
+  const res = await (
+    scope === "all" ? stmt.bind(from, to) : stmt.bind(from, to, scope)
+  ).all();
   const rows = res.results.map((r, i) => ({ ...r, rank: i + 1 }));
   ctx.waitUntil(
     cache.put(
       cacheKey,
       new Response(JSON.stringify(rows), {
-        headers: { 'Cache-Control': `max-age=${live ? 30 : 600}` },
+        headers: { "Cache-Control": `max-age=${live ? 30 : 600}` },
       }),
     ),
   );
@@ -537,11 +594,13 @@ async function ranking(ctx, scope, from, to) {
 async function finalizeDays(ctx) {
   const db = ctx.env.DB;
   const today = dayKey();
-  const done = (await db.prepare(`SELECT v FROM meta WHERE k='awarded_through'`).first())?.v;
+  const done = (
+    await db.prepare(`SELECT v FROM meta WHERE k='awarded_through'`).first()
+  )?.v;
   if (done && done >= addDays(today, -1)) return;
   const pending = await db
     .prepare(
-      `SELECT DISTINCT day FROM attempts WHERE submitted_at IS NOT NULL AND day < ? ${done ? 'AND day > ?' : ''} ORDER BY day`,
+      `SELECT DISTINCT day FROM attempts WHERE submitted_at IS NOT NULL AND day < ? ${done ? "AND day > ?" : ""} ORDER BY day`,
     )
     .bind(...(done ? [today, done] : [today]))
     .all();
@@ -552,7 +611,9 @@ async function finalizeDays(ctx) {
       for (const r of rows.slice(0, 10))
         stmts.push(
           db
-            .prepare(`INSERT OR IGNORE INTO awards (day, scope, uid, rank) VALUES (?, ?, ?, ?)`)
+            .prepare(
+              `INSERT OR IGNORE INTO awards (day, scope, uid, rank) VALUES (?, ?, ?, ?)`,
+            )
             .bind(day, scope, r.uid, r.rank),
         );
     }
@@ -568,18 +629,27 @@ async function finalizeDays(ctx) {
 
 function titlesOf(all, played, streak) {
   const t = [];
-  if (all.firsts >= 10) t.push({ id: 'legende', label: 'Légende de Rhetor', tone: 'gold' });
-  else if (all.firsts >= 3) t.push({ id: 'champion', label: 'Champion', tone: 'gold' });
-  else if (all.firsts >= 1) t.push({ id: 'vainqueur', label: 'Vainqueur du jour', tone: 'gold' });
-  if (all.top3 >= 10) t.push({ id: 'podium', label: 'Abonné au podium', tone: 'silver' });
-  else if (all.top3 >= 1) t.push({ id: 'podium1', label: 'Sur le podium', tone: 'silver' });
-  if (all.top10 >= 30) t.push({ id: 'elite', label: 'Élite mondiale', tone: 'bronze' });
-  else if (all.top10 >= 5) t.push({ id: 'top10', label: 'Habitué du Top 10', tone: 'bronze' });
-  if (streak >= 30) t.push({ id: 'fidele', label: 'Fidèle au rendez-vous', tone: 'accent' });
-  else if (streak >= 7) t.push({ id: 'regulier', label: 'Régulier', tone: 'accent' });
-  if (played >= 100) t.push({ id: 'veteran', label: 'Vétéran', tone: 'accent' });
+  if (all.firsts >= 10)
+    t.push({ id: "legende", label: "Légende de Rhetor", tone: "gold" });
+  else if (all.firsts >= 3)
+    t.push({ id: "champion", label: "Champion", tone: "gold" });
+  else if (all.firsts >= 1)
+    t.push({ id: "vainqueur", label: "Vainqueur du jour", tone: "gold" });
+  if (all.top3 >= 10)
+    t.push({ id: "podium", label: "Abonné au podium", tone: "silver" });
+  else if (all.top3 >= 1)
+    t.push({ id: "podium1", label: "Sur le podium", tone: "silver" });
+  if (all.top10 >= 30) t.push({ id: "elite", label: "Élite", tone: "bronze" });
+  else if (all.top10 >= 5)
+    t.push({ id: "top10", label: "Habitué du Top 10", tone: "bronze" });
+  if (streak >= 30)
+    t.push({ id: "fidele", label: "Fidèle au rendez-vous", tone: "accent" });
+  else if (streak >= 7)
+    t.push({ id: "regulier", label: "Régulier", tone: "accent" });
+  if (played >= 100)
+    t.push({ id: "veteran", label: "Vétéran", tone: "accent" });
   else if (played >= 1 && t.length === 0)
-    t.push({ id: 'candidat', label: 'Candidat', tone: 'accent' });
+    t.push({ id: "candidat", label: "Candidat", tone: "accent" });
   return t;
 }
 
@@ -587,7 +657,7 @@ function titlesOf(all, played, streak) {
 
 /** Jour d'un examen gratuit déjà passé cette semaine (autre qu'aujourd'hui), sinon null. */
 async function freeUsedOn(db, uid, app, day) {
-  const [from, to] = periodRange('week', day);
+  const [from, to] = periodRange("week", day);
   const row = await db
     .prepare(
       `SELECT day FROM attempts WHERE uid=? AND app=? AND day BETWEEN ? AND ? AND day <> ? LIMIT 1`,
@@ -597,41 +667,58 @@ async function freeUsedOn(db, uid, app, day) {
   return row?.day ?? null;
 }
 
-const nextWeekInMs = (day) => dayStart(addDays(periodRange('week', day)[1], 1)) - Date.now();
+const nextWeekInMs = (day) =>
+  dayStart(addDays(periodRange("week", day)[1], 1)) - Date.now();
 
 // ─── Notifications (Web Push sans contenu : le téléphone choisit le message) ─
 
 const b64url = (buf) =>
   btoa(String.fromCharCode(...new Uint8Array(buf)))
-    .replace(/\+/g, '-')
-    .replace(/\//g, '_')
-    .replace(/=+$/, '');
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "");
 
 /** Clés VAPID du serveur : créées une fois, gardées dans la base. */
 async function vapidKeys(db) {
   const row = await db.prepare(`SELECT v FROM meta WHERE k='vapid'`).first();
   if (row?.v) return JSON.parse(row.v);
-  const pair = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, [
-    'sign',
-    'verify',
-  ]);
+  const pair = await crypto.subtle.generateKey(
+    { name: "ECDSA", namedCurve: "P-256" },
+    true,
+    ["sign", "verify"],
+  );
   const keys = {
-    priv: await crypto.subtle.exportKey('jwk', pair.privateKey),
-    pub: b64url(await crypto.subtle.exportKey('raw', pair.publicKey)),
+    priv: await crypto.subtle.exportKey("jwk", pair.privateKey),
+    pub: b64url(await crypto.subtle.exportKey("raw", pair.publicKey)),
   };
-  await db.prepare(`INSERT OR IGNORE INTO meta (k, v) VALUES ('vapid', ?)`).bind(JSON.stringify(keys)).run();
-  return JSON.parse((await db.prepare(`SELECT v FROM meta WHERE k='vapid'`).first()).v);
+  await db
+    .prepare(`INSERT OR IGNORE INTO meta (k, v) VALUES ('vapid', ?)`)
+    .bind(JSON.stringify(keys))
+    .run();
+  return JSON.parse(
+    (await db.prepare(`SELECT v FROM meta WHERE k='vapid'`).first()).v,
+  );
 }
 
 async function vapidHeader(keys, endpoint) {
   const enc = (o) => b64url(new TextEncoder().encode(JSON.stringify(o)));
-  const unsigned = `${enc({ typ: 'JWT', alg: 'ES256' })}.${enc({
+  const unsigned = `${enc({ typ: "JWT", alg: "ES256" })}.${enc({
     aud: new URL(endpoint).origin,
     exp: Math.floor(Date.now() / 1000) + 12 * 3600,
-    sub: 'mailto:isidorehf@gmail.com',
+    sub: "mailto:isidorehf@gmail.com",
   })}`;
-  const key = await crypto.subtle.importKey('jwk', keys.priv, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
-  const sig = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key, new TextEncoder().encode(unsigned));
+  const key = await crypto.subtle.importKey(
+    "jwk",
+    keys.priv,
+    { name: "ECDSA", namedCurve: "P-256" },
+    false,
+    ["sign"],
+  );
+  const sig = await crypto.subtle.sign(
+    { name: "ECDSA", hash: "SHA-256" },
+    key,
+    new TextEncoder().encode(unsigned),
+  );
   return `vapid t=${unsigned}.${b64url(sig)}, k=${keys.pub}`;
 }
 
@@ -656,13 +743,23 @@ async function pushTick(env) {
   for (const r of rows.results) {
     try {
       const res = await fetch(r.endpoint, {
-        method: 'POST',
-        headers: { TTL: '43200', Urgency: 'normal', Authorization: await vapidHeader(keys, r.endpoint) },
+        method: "POST",
+        headers: {
+          TTL: "43200",
+          Urgency: "normal",
+          Authorization: await vapidHeader(keys, r.endpoint),
+        },
       });
       if (res.status === 404 || res.status === 410)
-        await db.prepare(`DELETE FROM push_subs WHERE endpoint=?`).bind(r.endpoint).run();
+        await db
+          .prepare(`DELETE FROM push_subs WHERE endpoint=?`)
+          .bind(r.endpoint)
+          .run();
       else {
-        await db.prepare(`UPDATE push_subs SET last_day=? WHERE endpoint=?`).bind(today, r.endpoint).run();
+        await db
+          .prepare(`UPDATE push_subs SET last_day=? WHERE endpoint=?`)
+          .bind(today, r.endpoint)
+          .run();
         if (res.ok) sent += 1;
       }
     } catch {
@@ -675,9 +772,15 @@ async function pushTick(env) {
 /** Passage régulier déclenché par le trafic (au plus toutes les 10 minutes). */
 async function maybeTick(ctx) {
   const db = ctx.env.DB;
-  const last = Number((await db.prepare(`SELECT v FROM meta WHERE k='push_tick'`).first())?.v ?? 0);
+  const last = Number(
+    (await db.prepare(`SELECT v FROM meta WHERE k='push_tick'`).first())?.v ??
+      0,
+  );
   if (Date.now() - last < 10 * 60_000) return;
-  await db.prepare(`INSERT OR REPLACE INTO meta (k, v) VALUES ('push_tick', ?)`).bind(String(Date.now())).run();
+  await db
+    .prepare(`INSERT OR REPLACE INTO meta (k, v) VALUES ('push_tick', ?)`)
+    .bind(String(Date.now()))
+    .run();
   ctx.waitUntil(pushTick(ctx.env).catch(() => 0));
 }
 
@@ -690,20 +793,25 @@ async function maybeTick(ctx) {
  */
 const AI_LIMITS = { cards: 30, oral: 5, useit: 15, video: 10, bg: 150 };
 const AI_LABEL = {
-  cards: 'cartes créées par l’IA',
-  oral: 'corrections d’exercices oraux',
-  useit: 'corrections « Utilise-le »',
-  video: 'analyses de vidéos',
-  bg: 'demandes à l’IA',
+  cards: "cartes créées par l’IA",
+  oral: "corrections d’exercices oraux",
+  useit: "corrections « Utilise-le »",
+  video: "analyses de vidéos",
+  bg: "demandes à l’IA",
 };
 
 async function quotaUsed(db, uid, day) {
-  const rows = (await db.prepare(`SELECT kind, used FROM ai_quota WHERE uid=? AND day=?`).bind(uid, day).all()).results;
+  const rows = (
+    await db
+      .prepare(`SELECT kind, used FROM ai_quota WHERE uid=? AND day=?`)
+      .bind(uid, day)
+      .all()
+  ).results;
   return Object.fromEntries(rows.map((r) => [r.kind, r.used]));
 }
 
 async function useAiQuota(db, uid, kind, cost) {
-  if (!AI_LIMITS[kind]) kind = 'bg';
+  if (!AI_LIMITS[kind]) kind = "bg";
   cost = Math.max(1, Math.min(50, Math.round(cost) || 1));
   const day = dayKey();
   const used = (await quotaUsed(db, uid, day))[kind] ?? 0;
@@ -714,7 +822,9 @@ async function useAiQuota(db, uid, kind, cost) {
       { quota: kind, limit: AI_LIMITS[kind] },
     );
   await db
-    .prepare(`INSERT INTO ai_quota (uid, day, kind, used) VALUES (?, ?, ?, ?) ON CONFLICT(uid, day, kind) DO UPDATE SET used = used + excluded.used`)
+    .prepare(
+      `INSERT INTO ai_quota (uid, day, kind, used) VALUES (?, ?, ?, ?) ON CONFLICT(uid, day, kind) DO UPDATE SET used = used + excluded.used`,
+    )
     .bind(uid, day, kind, Math.min(cost, AI_LIMITS[kind] - used))
     .run();
   return { kind, cost: Math.min(cost, AI_LIMITS[kind] - used), day };
@@ -723,11 +833,16 @@ async function useAiQuota(db, uid, kind, cost) {
 /** Rend le quota d'une demande qui n'a pas abouti. */
 async function refundAiQuota(db, uid, q) {
   if (!q) return;
-  await db.prepare(`UPDATE ai_quota SET used = MAX(0, used - ?) WHERE uid=? AND day=? AND kind=?`).bind(q.cost, uid, q.day, q.kind).run();
+  await db
+    .prepare(
+      `UPDATE ai_quota SET used = MAX(0, used - ?) WHERE uid=? AND day=? AND kind=?`,
+    )
+    .bind(q.cost, uid, q.day, q.kind)
+    .run();
 }
 
 const keysOf = (v) =>
-  String(v ?? '')
+  String(v ?? "")
     .split(/[\s,;]+/)
     .filter(Boolean)
     .sort(() => Math.random() - 0.5);
@@ -737,16 +852,16 @@ function chatUpstreams(env) {
   const out = [];
   for (const key of keysOf(env.GEMINI_KEYS ?? env.GEMINI_KEY))
     out.push({
-      url: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
+      url: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
       key,
-      model: env.GEMINI_MODEL || 'gemini-3.5-flash-lite',
+      model: env.GEMINI_MODEL || "gemini-3.5-flash-lite",
       gemini: true,
     });
   for (const key of keysOf(env.GROQ_KEYS ?? env.GROQ_KEY))
     out.push({
-      url: 'https://api.groq.com/openai/v1/chat/completions',
+      url: "https://api.groq.com/openai/v1/chat/completions",
       key,
-      model: env.GROQ_MODEL || 'openai/gpt-oss-120b',
+      model: env.GROQ_MODEL || "openai/gpt-oss-120b",
       gemini: false,
     });
   return out;
@@ -754,29 +869,41 @@ function chatUpstreams(env) {
 
 function passthrough(request, res) {
   const headers = new Headers(corsHeaders(request));
-  headers.set('Content-Type', res.headers.get('Content-Type') ?? 'application/json');
-  headers.set('Cache-Control', 'no-store');
+  headers.set(
+    "Content-Type",
+    res.headers.get("Content-Type") ?? "application/json",
+  );
+  headers.set("Cache-Control", "no-store");
   return new Response(res.body, { status: res.status, headers });
 }
 
 /** Proxy « chat/completions » : même format qu'OpenAI, flux compris. */
 async function aiChat(ctx, user, request, kind, cost) {
-  if (!user.active) throw new HttpError(402, 'L’IA est réservée aux comptes activés.', { needPremium: true });
+  if (!user.active)
+    throw new HttpError(402, "L’IA est réservée aux comptes activés.", {
+      needPremium: true,
+    });
   const req = await body(request);
   // L'équipe (droit « séries ») n'a pas de limite : elle prépare les cartes de tout le monde.
-  const q = user.editor ? null : await useAiQuota(ctx.env.DB, user.uid, kind, cost);
+  const q = user.editor
+    ? null
+    : await useAiQuota(ctx.env.DB, user.uid, kind, cost);
   const ups = chatUpstreams(ctx.env);
-  if (!ups.length) throw new HttpError(503, 'IA de l’équipe pas encore configurée.');
+  if (!ups.length)
+    throw new HttpError(503, "IA de l’équipe pas encore configurée.");
   let last = null;
   for (const u of ups) {
     const payload = { ...req, model: u.model };
     if (u.gemini) delete payload.reasoning_effort;
-    else if (/gpt-oss/.test(u.model)) payload.reasoning_effort = 'low';
+    else if (/gpt-oss/.test(u.model)) payload.reasoning_effort = "low";
     let res;
     try {
       res = await fetch(u.url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${u.key}` },
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${u.key}`,
+        },
         body: JSON.stringify(payload),
       });
     } catch (e) {
@@ -794,25 +921,39 @@ async function aiChat(ctx, user, request, kind, cost) {
   }
   await refundAiQuota(ctx.env.DB, user.uid, q);
   if (last instanceof Response) return passthrough(request, last);
-  throw last ?? new HttpError(503, 'IA indisponible pour le moment.');
+  throw last ?? new HttpError(503, "IA indisponible pour le moment.");
 }
 
 /** Proxy Gemini « generateContent » (vidéo YouTube, audio). */
 async function aiGemini(ctx, user, request, model, kind, cost) {
-  if (!user.active) throw new HttpError(402, 'L’IA est réservée aux comptes activés.', { needPremium: true });
-  if (!/^[\w.-]{3,60}$/.test(model)) throw new HttpError(400, 'Modèle invalide.');
+  if (!user.active)
+    throw new HttpError(402, "L’IA est réservée aux comptes activés.", {
+      needPremium: true,
+    });
+  if (!/^[\w.-]{3,60}$/.test(model))
+    throw new HttpError(400, "Modèle invalide.");
   const raw = await request.text();
-  if (raw.length > 25_000_000) throw new HttpError(413, 'Fichier trop lourd.');
-  const q = user.editor ? null : await useAiQuota(ctx.env.DB, user.uid, kind || 'video', cost);
+  if (raw.length > 25_000_000) throw new HttpError(413, "Fichier trop lourd.");
+  const q = user.editor
+    ? null
+    : await useAiQuota(ctx.env.DB, user.uid, kind || "video", cost);
   const keys = keysOf(ctx.env.GEMINI_KEYS ?? ctx.env.GEMINI_KEY);
-  if (!keys.length) throw new HttpError(503, 'IA de l’équipe pas encore configurée.');
+  if (!keys.length)
+    throw new HttpError(503, "IA de l’équipe pas encore configurée.");
   let last = null;
   for (const key of keys) {
     let res;
     try {
       res = await fetch(
         `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
-        { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key }, body: raw },
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-goog-api-key": key,
+          },
+          body: raw,
+        },
       );
     } catch (e) {
       last = new HttpError(502, String(e?.message ?? e));
@@ -840,12 +981,13 @@ let saTokenUntil = 0;
 function pemBytes(pem) {
   // Tolère une clé collée avec des « \n » écrits en toutes lettres ou des caractères parasites.
   const b64 = String(pem)
-    .replace(/\\n/g, '\n')
-    .replace(/-----[^-]+-----/g, '')
-    .replace(/[^A-Za-z0-9+/=]/g, '');
+    .replace(/\\n/g, "\n")
+    .replace(/-----[^-]+-----/g, "")
+    .replace(/[^A-Za-z0-9+/=]/g, "");
   const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
   // Ignore d'éventuels octets en trop après la structure DER (longueur annoncée en tête).
-  if (bytes[0] === 0x30 && bytes[1] === 0x82) return bytes.slice(0, ((bytes[2] << 8) | bytes[3]) + 4);
+  if (bytes[0] === 0x30 && bytes[1] === 0x82)
+    return bytes.slice(0, ((bytes[2] << 8) | bytes[3]) + 4);
   return bytes;
 }
 
@@ -854,23 +996,30 @@ function pemBytes(pem) {
  * l'outil rhetor-admin.pages.dev/outil-cle.html (insensible au copier-coller), soit le JSON brut.
  */
 async function serviceAccount(env) {
-  const raw = String(env.FIREBASE_SA ?? '').trim();
-  const m = /^rhetor1:([^:\s]+):([0-9a-f]+):([0-9a-f]{8})$/i.exec(raw.replace(/\s+/g, ''));
+  const raw = String(env.FIREBASE_SA ?? "").trim();
+  const m = /^rhetor1:([^:\s]+):([0-9a-f]+):([0-9a-f]{8})$/i.exec(
+    raw.replace(/\s+/g, ""),
+  );
   if (m) {
     const der = Uint8Array.from(m[2].match(/../g), (h) => parseInt(h, 16));
-    const sum = [...new Uint8Array(await crypto.subtle.digest('SHA-256', der))]
+    const sum = [...new Uint8Array(await crypto.subtle.digest("SHA-256", der))]
       .slice(0, 4)
-      .map((b) => b.toString(16).padStart(2, '0'))
-      .join('');
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
     if (sum !== m[3].toLowerCase())
-      throw new HttpError(503, 'Clé Firebase abîmée au collage : recopie-la avec l’outil.');
+      throw new HttpError(
+        503,
+        "Clé Firebase abîmée au collage : recopie-la avec l’outil.",
+      );
     return { client_email: m[1], der };
   }
   try {
     const sa = JSON.parse(raw);
     return { client_email: sa.client_email, der: pemBytes(sa.private_key) };
   } catch {
-    throw new HttpError(503, 'Activation automatique pas encore configurée.', { notConfigured: true });
+    throw new HttpError(503, "Activation automatique pas encore configurée.", {
+      notConfigured: true,
+    });
   }
 }
 
@@ -879,21 +1028,35 @@ async function adminToken(env) {
   const sa = await serviceAccount(env);
   const now = Math.floor(Date.now() / 1000);
   const enc = (o) => b64url(new TextEncoder().encode(JSON.stringify(o)));
-  const unsigned = `${enc({ alg: 'RS256', typ: 'JWT' })}.${enc({
+  const unsigned = `${enc({ alg: "RS256", typ: "JWT" })}.${enc({
     iss: sa.client_email,
-    scope: 'https://www.googleapis.com/auth/datastore',
-    aud: 'https://oauth2.googleapis.com/token',
+    scope: "https://www.googleapis.com/auth/datastore",
+    aud: "https://oauth2.googleapis.com/token",
     iat: now,
     exp: now + 3600,
   })}`;
-  const key = await crypto.subtle.importKey('pkcs8', sa.der, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['sign']);
-  const sig = await crypto.subtle.sign('RSASSA-PKCS1-v1_5', key, new TextEncoder().encode(unsigned));
-  const res = await fetch('https://oauth2.googleapis.com/token', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: `grant_type=${encodeURIComponent('urn:ietf:params:oauth:grant-type:jwt-bearer')}&assertion=${unsigned}.${b64url(sig)}`,
+  const key = await crypto.subtle.importKey(
+    "pkcs8",
+    sa.der,
+    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const sig = await crypto.subtle.sign(
+    "RSASSA-PKCS1-v1_5",
+    key,
+    new TextEncoder().encode(unsigned),
+  );
+  const res = await fetch("https://oauth2.googleapis.com/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: `grant_type=${encodeURIComponent("urn:ietf:params:oauth:grant-type:jwt-bearer")}&assertion=${unsigned}.${b64url(sig)}`,
   });
-  if (!res.ok) throw new HttpError(503, 'Activation automatique indisponible (compte de service).');
+  if (!res.ok)
+    throw new HttpError(
+      503,
+      "Activation automatique indisponible (compte de service).",
+    );
   saToken = (await res.json()).access_token;
   saTokenUntil = Date.now() + 50 * 60_000;
   return saToken;
@@ -903,11 +1066,15 @@ const ACCESS_URL = (uid) =>
   `https://firestore.googleapis.com/v1/projects/${PROJECT}/databases/(default)/documents/access/${uid}`;
 
 async function readAccess(env, uid) {
-  const res = await fetch(ACCESS_URL(uid), { headers: { Authorization: `Bearer ${await adminToken(env)}` } });
+  const res = await fetch(ACCESS_URL(uid), {
+    headers: { Authorization: `Bearer ${await adminToken(env)}` },
+  });
   if (res.status === 404) return null;
-  if (!res.ok) throw new HttpError(503, 'Lecture de l’accès impossible.');
+  if (!res.ok) throw new HttpError(503, "Lecture de l’accès impossible.");
   const f = (await res.json()).fields ?? {};
-  const until = f.until?.timestampValue ? Date.parse(f.until.timestampValue) : undefined;
+  const until = f.until?.timestampValue
+    ? Date.parse(f.until.timestampValue)
+    : undefined;
   return {
     active: f.active?.booleanValue === true && (until ?? Infinity) > Date.now(),
     until,
@@ -919,49 +1086,76 @@ async function readAccess(env, uid) {
 async function writeAccess(env, uid, fields) {
   const doc = {};
   for (const [k, v] of Object.entries(fields)) {
-    if (typeof v === 'boolean') doc[k] = { booleanValue: v };
-    else if (k === 'until' || k === 'updatedAt') doc[k] = { timestampValue: new Date(v).toISOString() };
+    if (typeof v === "boolean") doc[k] = { booleanValue: v };
+    else if (k === "until" || k === "updatedAt")
+      doc[k] = { timestampValue: new Date(v).toISOString() };
     else doc[k] = { stringValue: String(v) };
   }
-  const mask = Object.keys(doc).map((k) => `updateMask.fieldPaths=${k}`).join('&');
+  const mask = Object.keys(doc)
+    .map((k) => `updateMask.fieldPaths=${k}`)
+    .join("&");
   const res = await fetch(`${ACCESS_URL(uid)}?${mask}`, {
-    method: 'PATCH',
-    headers: { Authorization: `Bearer ${await adminToken(env)}`, 'Content-Type': 'application/json' },
+    method: "PATCH",
+    headers: {
+      Authorization: `Bearer ${await adminToken(env)}`,
+      "Content-Type": "application/json",
+    },
     body: JSON.stringify({ fields: doc }),
   });
-  if (!res.ok) throw new HttpError(503, 'Activation impossible pour le moment.');
+  if (!res.ok)
+    throw new HttpError(503, "Activation impossible pour le moment.");
   accessCache.delete(uid);
 }
 
 /** Prolonge l'accès de `days` jours (à partir de la fin actuelle si elle est à venir). */
 async function extendAccess(env, uid, days, extra = {}) {
   const cur = await readAccess(env, uid);
-  const base = cur?.active && cur.until ? Math.max(Date.now(), cur.until) : Date.now();
+  const base =
+    cur?.active && cur.until ? Math.max(Date.now(), cur.until) : Date.now();
   const until = base + days * DAY_MS;
-  await writeAccess(env, uid, { active: true, until, updatedAt: Date.now(), ...extra });
+  await writeAccess(env, uid, {
+    active: true,
+    until,
+    updatedAt: Date.now(),
+    ...extra,
+  });
   return until;
 }
 
 async function referralCode(db, uid) {
-  const row = await db.prepare(`SELECT code FROM referral_codes WHERE uid=?`).bind(uid).first();
+  const row = await db
+    .prepare(`SELECT code FROM referral_codes WHERE uid=?`)
+    .bind(uid)
+    .first();
   if (row) return row.code;
-  const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(uid)));
-  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const hash = new Uint8Array(
+    await crypto.subtle.digest("SHA-256", new TextEncoder().encode(uid)),
+  );
+  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
   for (let n = 6; n <= 10; n++) {
-    let code = '';
+    let code = "";
     for (let i = 0; i < n; i++) code += alphabet[hash[i] % alphabet.length];
-    const ins = await db.prepare(`INSERT OR IGNORE INTO referral_codes (code, uid) VALUES (?, ?)`).bind(code, uid).run();
+    const ins = await db
+      .prepare(`INSERT OR IGNORE INTO referral_codes (code, uid) VALUES (?, ?)`)
+      .bind(code, uid)
+      .run();
     if (ins.meta.changes === 1) return code;
   }
-  throw new HttpError(500, 'Code de parrainage impossible.');
+  throw new HttpError(500, "Code de parrainage impossible.");
 }
 
 /** Premier paiement d'un filleul : un mois offert au filleul et au parrain. */
 async function rewardReferral(env, uid) {
   const db = env.DB;
-  const ref = await db.prepare(`SELECT referrer FROM referrals WHERE referee=? AND rewarded=0`).bind(uid).first();
+  const ref = await db
+    .prepare(`SELECT referrer FROM referrals WHERE referee=? AND rewarded=0`)
+    .bind(uid)
+    .first();
   if (!ref) return false;
-  const upd = await db.prepare(`UPDATE referrals SET rewarded=1 WHERE referee=? AND rewarded=0`).bind(uid).run();
+  const upd = await db
+    .prepare(`UPDATE referrals SET rewarded=1 WHERE referee=? AND rewarded=0`)
+    .bind(uid)
+    .run();
   if (upd.meta.changes !== 1) return false;
   await extendAccess(env, uid, 30);
   await extendAccess(env, ref.referrer, 30, { trial: false });
@@ -975,41 +1169,85 @@ const DAILY_COUNT = 10;
 const DAILY_LOW = 20;
 
 /** Prompts de génération de chaque app (copiés depuis leur code : même qualité de cartes). */
-const DAILY_PROMPTS = {"r1": {"system": "Tu es un lexicographe francophone et un excellent pédagogue : tu sais expliquer les mots les plus rares avec des mots d'enfant.\nTu écris un français impeccable, précis et naturel.\nTu réponds TOUJOURS par un unique objet JSON valide, sans texte avant ni après, sans bloc de code.", "user": "Propose 12 carte(s) de vocabulaire français.\n\nTypes acceptés : mots simples (un seul mot) ; expressions et locutions de plusieurs mots (ex. « à brûle-pourpoint », « tirer les marrons du feu »). Varie les types.\nNiveaux acceptés : courant, soutenu, litteraire, rare.\n- \"courant\" : connu de la plupart des locuteurs, mais pas banal.\n- \"soutenu\" : vocabulaire choisi, écrit soigné, discours formel.\n- \"litteraire\" : surtout présent en littérature, rare à l'oral.\n- \"rare\" : peu usité, précieux ou vieilli, mais toujours compréhensible et utile à connaître.\nLe niveau décrit le MOT, jamais son explication : l'explication est toujours simple.\nThème libre : varie les domaines.\n\nChoisis des termes INTÉRESSANTS, utiles et non banals, qui enrichissent réellement le vocabulaire d'un adulte cultivé.\nTermes DÉJÀ connus, à ne JAMAIS proposer (ni variante orthographique) :\n__RHETOR_CONNUS__\n\nCLARTÉ ABSOLUE (règle prioritaire) : la définition et les exemples doivent être compris par un enfant de 7 ans.\n- Mots simples et courants, phrases courtes, une seule idée par phrase.\n- Aucun mot plus difficile que le terme expliqué ; ni jargon, ni tournure savante, ni abréviation.\n- Pas de définition « en cascade » qui renvoie à un autre mot compliqué (interdit : « pusillanime : qui manque de magnanimité »).\n- Les exemples montrent une scène concrète de la vie de tous les jours, qu'un enfant peut imaginer.\n- Même pour un mot rare ou littéraire, c'est le MOT qui est difficile, jamais son explication.\n  Exemple attendu — « pusillanime » : « Qui a peur de tout et n'ose rien faire. » ; exemple : « Trop pusillanime, Léo n'a jamais osé lever la main en classe. »\n\nRègles de qualité :\n1. Définition : courte, exacte, qui ne répète JAMAIS le terme ni un mot de sa famille. Va à l'essentiel.\n2. Exemples : 2 phrase(s) naturelle(s), courte(s) et variée(s), qui MONTRENT le sens en contexte. Le terme y figure TEL QUEL ou correctement conjugué/accordé (au moins un exemple contient le terme exactement sous sa forme de base, pour un exercice « phrase à trou »). Interdit : phrases creuses du type « Ce mot est difficile » ou « Il a utilisé le mot X ».\n3. Expression idiomatique : donner le sens FIGURÉ (jamais la lecture littérale) et un exemple d'emploi réel.\n4. \"pos\" : classe grammaticale abrégée à la française (ex. « nom masc. », « adj. », « verbe », « loc. verb. », « loc. adv. »).\n5. \"distractors\" : exactement 3 FAUSSES définitions plausibles, écrites aussi simplement que la vraie (même longueur, même ton), pour que la bonne réponse ne se repère pas à sa simplicité. Ni absurdes, ni trop proches de la vérité : aucune ne doit pouvoir être jugée correcte. Elles ne contiennent pas le terme.\n6. \"termDistractors\" : exactement 3 mots ou expressions français RÉELS, de même nature et de forme ou de niveau voisins, qui pourraient tromper, mais dont le sens ne correspond PAS à la définition. Jamais un synonyme du terme.\n7. \"synonyms\" : jusqu'à 5 vrais synonymes dans le sens de la définition (pour une expression : expressions ou mots équivalents), du plus proche au plus lointain. \"antonyms\" : jusqu'à 5 vrais contraires, du plus net au plus lointain ; liste plus courte, voire vide, s'il n'en existe pas. Jamais de mot approximatif pour remplir.\n8. N'invente jamais un mot ni un sens. Ne donne ni registre ni étymologie.\n\nLongueurs MAXIMALES à respecter strictement (espaces compris) :\n- terme : 50 caractères ;\n- définition : 140 caractères ;\n- chaque exemple : 120 caractères, et exactement 2 exemple(s) ;\n- synonymes (\"synonyms\") : 5 au plus, seulement de vrais synonymes, du plus proche au plus lointain ;\n- contraires (\"antonyms\") : 5 au plus, seulement de vrais contraires (liste plus courte, voire vide, s'il n'en existe pas) ;\n- chaque fausse définition (distractors) : 140 caractères, de longueur proche de la vraie ;\n- chaque mot piège (termDistractors) : 50 caractères.\nPréfère toujours la formulation la plus courte et la plus claire.\n\nSchéma JSON exact attendu :\n{\n  \"cards\": [\n    {\n      \"kind\": \"mot\" | \"expression\",\n      \"term\": \"string\",\n      \"pos\": \"string\",\n      \"level\": \"courant\" | \"soutenu\" | \"litteraire\" | \"rare\",\n      \"definition\": \"string\",\n      \"examples\": [\"string\", \"string\"],\n      \"synonyms\": [\"string\"],\n      \"antonyms\": [\"string\"],\n      \"distractors\": [\"string\", \"string\", \"string\"],\n      \"termDistractors\": [\"string\", \"string\", \"string\"]\n    }\n  ]\n}", "temperature": 0.95, "maxTokens": 9000}, "r2": {"system": "Tu es un lexicographe francophone et un professeur d'élégance verbale : tu aides à remplacer les mots de tous les jours, familiers, argotiques ou vulgaires, par des façons plus soignées et plus élégantes de dire la même chose.\nLes mots vulgaires ou grossiers sont un sujet d'étude : tu les traites calmement, sans jugement ni censure, pour proposer mieux. Tu n'ajoutes jamais d'insulte visant une personne ou un groupe.\nTu écris un français impeccable, précis et naturel.\nTu réponds TOUJOURS par un unique objet JSON valide, sans texte avant ni après, sans bloc de code.", "user": "Propose 12 carte(s) « Mieux dire » : pour chaque carte, un mot ou une phrase de tous les jours (le terme de départ) et des façons plus élégantes de dire la même chose.\n\nTypes de terme de départ acceptés : mots de tous les jours (un seul mot, ex. « manger », « bosser », « truc ») ; phrases et tournures de tous les jours (plusieurs mots, ex. « j’en ai marre », « ça me saoule », « se casser ») ; pièges du français (cartes \"piege\" : une faute courante à éviter, voir les règles des cartes « piège »). Varie les types.\nRegistres de départ acceptés : courant, familier, argot, vulgaire (les pièges sont toujours \"courant\").\nThème libre : varie les situations de la vie (travail, émotions, repas, argent, fatigue, disputes…).\n\nChoisis des termes de départ VRAIMENT employés au quotidien, ceux qu'on a envie de remplacer pour mieux s'exprimer (à l'écrit, au travail, en public).\nTermes de départ DÉJÀ connus, à ne JAMAIS reproposer (ni variante) :\n__RHETOR_CONNUS__\n\nCLARTÉ (règle prioritaire) : le sens (\"definition\") et les exemples se comprennent immédiatement.\n- Mots simples, phrases courtes, une seule idée par phrase, scènes concrètes de la vie de tous les jours.\n- C'est la façon de dire qui s'élève, jamais l'explication.\n\nRègles de qualité :\n1. \"term\" : le mot ou la phrase de TOUS LES JOURS, tel qu'on le dit vraiment (verbe à l'infinitif, phrase à la première personne si c'en est une, ex. « j'en ai marre »). Minuscule initiale.\n2. \"level\" : registre de ce mot de départ.\nRegistre du MOT DE DÉPART (\"level\") :\n- \"courant\" : mot de tous les jours, neutre mais plat (ex. « manger », « dire », « beaucoup »).\n- \"familier\" : relâché, oral (ex. « bosser », « un truc », « j'en ai marre »).\n- \"argot\" : argot ou verlan (ex. « bouffer », « un keum », « se barrer »).\n- \"vulgaire\" : grossier ou cru (ex. « chier », « foutre le camp »).\n3. \"definition\" : le SENS, en une phrase courte et neutre, qui ne répète pas le terme (ex. « manger » → « Prendre de la nourriture. »).\n4. \"synonyms\" : les MOTS ÉLÉGANTS qui disent la même chose (un mot chacun, ou un mot composé / verbe pronominal comme « se sustenter »). Plus soignés que le terme, réellement employés à l'écrit soigné ou à l'oral soutenu, du plus usuel au plus recherché. Même sens, même nature grammaticale (un verbe → des verbes à l'infinitif). Jamais plus familier que le terme, jamais un mot inventé ou ridicule de préciosité. Si une nuance compte, choisis le sens le plus courant du terme.\n5. \"expressions\" : des EXPRESSIONS ÉLÉGANTES de plusieurs mots qui disent la même chose (ex. « manger » → « passer à table », « prendre son repas », « se mettre à table »). Différentes des mots élégants, naturelles, jamais vulgaires.\n6. \"examples\" : 2 phrase(s) courte(s) qui montrent la version élégante EN SITUATION : chacune emploie UN des mots ou expressions élégants, tel quel ou correctement conjugué/accordé. Le premier exemple contient le PREMIER mot élégant exactement sous la forme donnée dans \"synonyms\" (pour un exercice « phrase à compléter »). N'y mets jamais le terme de départ.\n7. \"pos\" : classe grammaticale abrégée à la française du terme (ex. « verbe », « nom masc. », « adj. », « loc. verb. », « phrase »).\n8. \"distractors\" : exactement 3 FAUX SENS plausibles, écrits aussi simplement que le vrai (même longueur, même ton). Aucun ne doit pouvoir être jugé correct. Ils ne contiennent pas le terme.\n9. \"termDistractors\" : exactement 3 mots ou expressions ÉLÉGANTS et RÉELS, de même nature que les mots élégants, qui pourraient tromper mais ne veulent PAS dire la même chose que le terme (ex. pour « manger » : « s'enquérir », « se prélasser », « deviser »). Jamais un synonyme du terme.\n10. \"masked\" : SEULEMENT si \"level\" vaut \"vulgaire\" : le terme recopié avec les lettres intérieures du ou des mots grossiers remplacées par des astérisques, première et dernière lettre gardées (ex. « foutre le camp » → « f****e le camp »). Sinon, omets ce champ.\n11. N'invente jamais un mot ni un sens.\n\nCARTES « PIÈGE » (\"kind\": \"piege\") : une faute de français courante et remarquée, à éviter. Les champs changent de sens :\n- \"category\" : \"pleonasme\" (idée répétée : « monter en haut »), \"anglicisme\" (calque de l'anglais : « faire du sens »), \"accord\" (accord ou conjugaison fautifs : « si j'aurais su », « les fleurs que j'ai cueilli »), \"confusion\" (formes confondues : « près / prêt », « quand / quant »), \"tournure\" (construction fautive : « malgré que », « se rappeler de », « pallier à »).\n- \"term\" : la forme À ÉVITER, telle qu'on l'entend vraiment (ex. « Si j'aurais su… », « au jour d'aujourd'hui »).\n- \"synonyms\" : la ou les formes CORRECTES à dire à la place (1 à 3, la plus naturelle d'abord ; ex. « si j'avais su », « aujourd'hui », « à ce jour »).\n- \"expressions\" : liste vide.\n- \"definition\" : LE TRUC POUR RETENIR, en une phrase très courte et concrète (ex. « Pas de conditionnel après « si ». », « « Aujourd'hui » contient déjà le jour. »).\n- \"examples\" : phrases courtes et CORRECTES ; le premier contient le premier élément de \"synonyms\" exactement.\n- \"distractors\" : 3 FAUX trucs plausibles (mauvaises explications de la règle).\n- \"termDistractors\" : 3 autres formes FAUTIVES ou maladroites, proches de la bonne, qui pourraient tromper (jamais correctes).\n- \"level\" : \"courant\" ; \"pos\" : la catégorie en clair (ex. « pléonasme ») ; pas de \"masked\".\nStyle : bref et net, comme une fiche mémo. Uniquement des fautes réellement fréquentes, avec une correction sûre.\n\nLongueurs MAXIMALES à respecter strictement (espaces compris) :\n- terme : 50 caractères ;\n- définition : 140 caractères ;\n- chaque exemple : 120 caractères, et exactement 2 exemple(s) ;\n- mots élégants (synonyms) : exactement 4 ;\n- expressions élégantes (expressions) : exactement 3, de 60 caractères au plus chacune ;\n- chaque faux sens (distractors) : 140 caractères, de longueur proche du vrai ;\n- chaque mot piège (termDistractors) : 50 caractères.\nPréfère toujours la formulation la plus courte et la plus claire.\n\nSchéma JSON exact attendu :\n{\n  \"cards\": [\n    {\n      \"kind\": \"mot\" | \"expression\" | \"piege\",\n      \"category\": \"pleonasme\" | \"anglicisme\" | \"accord\" | \"confusion\" | \"tournure\" (seulement si piege),\n      \"term\": \"string\",\n      \"pos\": \"string\",\n      \"level\": \"courant\" | \"familier\" | \"argot\" | \"vulgaire\",\n      \"definition\": \"string\",\n      \"synonyms\": [\"string\", \"string\", \"string\", \"string\"],\n      \"expressions\": [\"string\", \"string\", \"string\"],\n      \"examples\": [\"string\", \"string\"],\n      \"distractors\": [\"string\", \"string\", \"string\"],\n      \"termDistractors\": [\"string\", \"string\", \"string\"],\n      \"masked\": \"string (seulement si vulgaire)\"\n    }\n  ]\n}", "temperature": 0.95, "maxTokens": 9000}, "r3": {"system": "Tu es un spécialiste de l'art oratoire et de la langue française : professeur de rhétorique, plume de discours et grand lecteur.\nTu connais les citations célèbres, leurs vrais auteurs, les œuvres d'où elles viennent et les grands discours où elles ont servi, ainsi que les connecteurs et tournures qui structurent un discours.\nTu es rigoureux sur les sources : tu préfères dire que l'auteur est incertain plutôt que d'inventer.\nTu écris un français impeccable, précis et naturel.\nTu réponds TOUJOURS par un unique objet JSON valide, sans texte avant ni après, sans bloc de code.", "user": "Propose 12 carte(s) pour enrichir un discours en français.\n\nTypes acceptés : formules sans auteur : connecteurs logiques, tournures et locutions utiles à l’oral (ex. « en dépit de », « au gré de », « à l’instar de ») ; citations réelles et attestées (auteurs, livres, discours célèbres). Varie les types.\n- \"citation\" : une phrase d'un auteur, d'un livre, d'un discours ou d'un personnage historique, connue et réellement attestée.\n- \"formule\" : une tournure, un connecteur logique ou une locution utile dans un discours (« en dépit de », « au gré de », « à l'instar de », « aux grands maux les grands remèdes »…). Pas d'auteur.\n- \"technique\" : une capsule mémo de prise de parole, pour réagir dans une situation précise (voir les règles des cartes « technique »). Pas d'auteur.\nTons acceptés : courant, soutenu, solennel, litteraire.\n- \"courant\" : se dit dans presque tous les discours, même simples.\n- \"soutenu\" : discours soigné, réunion, présentation professionnelle.\n- \"solennel\" : cérémonie, hommage, discours officiel.\n- \"litteraire\" : tournure ou citation savante, d'allure écrite.\nLe ton décrit la PHRASE, jamais son explication : l'explication reste simple.\nThème libre : varie les moments du discours (ouvrir, enchaîner, contredire, conclure…) et les occasions.\n\nChoisis des phrases VRAIMENT UTILES à l'oral, belles et percutantes, que l'on peut placer naturellement dans un vrai discours. Évite les banalités.\nPhrases DÉJÀ connues, à ne JAMAIS proposer (ni variante) :\n__RHETOR_CONNUS__\n\nVÉRITÉ DES SOURCES (règle absolue) :\n- Ne donne QUE des citations réellement attestées, recopiées fidèlement. N'invente jamais une citation, ni une variante « plus jolie ».\n- \"author\" : le vrai auteur, seulement si l'attribution est sûre et reconnue. Si la citation est attribuée à plusieurs personnes, d'origine populaire ou douteuse, écris exactement « Auteur inédit ». N'attribue jamais une phrase à une célébrité par facilité.\n- \"work\" : l'œuvre, le discours ou la source précise (avec l'année si tu la connais), UNIQUEMENT si tu en es sûr. Sinon, n'écris pas ce champ.\n- \"anecdote\" : seulement un fait historique réel et connu (qui, où, quand, pourquoi la phrase a marqué). Jamais d'anecdote inventée ou embellie. S'il n'y en a pas de sûre, n'écris pas ce champ.\n- Une formule n'a ni \"author\" ni \"work\".\n- En cas de doute sur un fait, abstiens-toi : un champ vide vaut mieux qu'une erreur.\n\nCLARTÉ ET BRIÈVETÉ (style fiche mémo) : le sens, le contexte et les exemples sont compris par tout le monde et se lisent d'un coup d'œil.\n- Mots simples, phrases courtes, une seule idée par phrase ; ni jargon ni abréviation, aucun remplissage.\n- Va à l'essentiel : la phrase la plus courte qui dit tout.\n- C'est la phrase à retenir qui peut être savante, jamais son explication.\n\nRègles de qualité :\n1. \"term\" : la phrase à retenir, exactement comme on la dit (la citation entre guillemets français « » ; une formule sans guillemets).\n2. \"definition\" (le sens) : ce que la phrase veut dire et l'idée qu'elle fait passer, en une ou deux phrases. Pour une formule : son sens et sa nuance (ex. « en dépit de » : malgré, avec une idée d'obstacle surmonté).\n3. \"context\" : quand et dans quel type de discours l'employer (ex. « Pour ouvrir un discours de remise de diplômes, quand on veut parler d'avenir. »).\n4. \"examples\" : 2 phrase(s) de discours naturelle(s) et concrète(s), où la phrase est employée TELLE QUELLE (pour une citation : introduite comme on le ferait à l'oral, ex. « Comme le disait Saint-Exupéry, … »). Au moins un exemple contient la phrase exactement, pour un exercice « phrase à trou ». Interdit : exemples creux.\n5. \"functions\" : 1 à 3 moments du discours où la phrase sert, parmi :\n- \"ouvrir\" : ouvrir un discours, capter l’attention, poser le sujet\n- \"presenter\" : présenter quelqu’un, lui rendre hommage, faire son portrait\n- \"enchainer\" : enchaîner deux idées, faire une transition\n- \"illustrer\" : illustrer une idée par une image ou un exemple\n- \"renforcer\" : aller dans le même sens, appuyer un argument\n- \"nuancer\" : nuancer, concéder, apporter une réserve\n- \"contredire\" : contredire, objecter, réfuter avec tact\n- \"emouvoir\" : émouvoir, toucher, inspirer\n- \"conclure\" : conclure, résumer, laisser une phrase qui marque\n6. \"synonyms\" : variantes ou formules proches de même sens (facultatif ; vide pour une citation).\n7. \"distractors\" : exactement 3 FAUX sens plausibles, de même longueur et de même ton que le vrai, ni absurdes ni trop proches : aucun ne doit pouvoir être jugé correct.\n8. \"termDistractors\" : exactement 3 AUTRES phrases réelles du même genre (autres citations ou formules de même allure), dont le sens ne correspond PAS au sens donné. Jamais une variante de la bonne réponse.\n\nCARTES « TECHNIQUE » (\"kind\": \"technique\") : une capsule mémo de prise de parole, très brève. Les champs changent de sens :\n- \"term\" : la SITUATION, vécue à la première personne, en quelques mots (ex. « Parler à l'improviste », « Un mot m'échappe », « On me pique », « Faire un reproche », « Me présenter en 30 s », « Mes idées s'enchaînent mal », « Je remplis les silences »).\n- \"reflex\" : le RÉFLEXE en un seul verbe à l'infinitif (ex. « Structurer », « Contourner », « Retourner », « Cadrer », « Intriguer », « Relier », « Épurer »).\n- \"definition\" : la CLÉ, une formule courte et mémorisable de 2 à 6 mots (ex. « Avis, raison, exemple », « Le définir sans le nommer », « Reprendre son mot en question », « Fait, impact, attente », « Base, relief, moteur », « Une pause plutôt qu'un tic »).\n- \"examples\" : 2 à 3 exemples TRÈS courts qui appliquent la clé, chacun préfixé par l'étape quand la clé en a (ex. « Avis : « Je suis plutôt favorable au télétravail. » », « Raison : « Ça me rend plus productif. » ») ou sous la forme « réplique → réponse » (ex. « « Tu manques d'ambition. » → « Depuis quand être réaliste, c'est manquer d'ambition ? » »).\n- \"context\" : une phrase courte qui dit quand s'en servir.\n- \"functions\" : 1 à 2 moments du discours concernés.\n- \"distractors\" : 3 FAUSSES clés plausibles, de même forme et de même longueur que la vraie.\n- \"termDistractors\" : 3 AUTRES situations de prise de parole, de même forme, auxquelles cette clé ne répond pas.\n- Ni \"author\", ni \"work\", ni \"anecdote\", ni \"synonyms\". \"level\" : \"courant\" ou \"soutenu\".\nDes techniques concrètes, éprouvées et applicables tout de suite, comme dans une fiche de formateur en prise de parole.\n\nLongueurs MAXIMALES à respecter strictement (espaces compris) :\n- phrase (term) : 180 caractères ;\n- sens (definition) : 200 caractères ;\n- contexte (context) : 200 caractères ;\n- anecdote : 400 caractères ;\n- chaque exemple : 180 caractères, et exactement 2 exemple(s) (technique : 2 ou 3, une par étape de la clé) ;\n- variantes (synonyms) : 2 au plus ;\n- chaque faux sens (distractors) : 200 caractères, de longueur proche de la vraie ;\n- chaque phrase piège (termDistractors) : 180 caractères.\nPréfère toujours la formulation la plus courte et la plus claire.\n\nSchéma JSON exact attendu :\n{\n  \"cards\": [\n    {\n      \"kind\": \"citation\" | \"formule\" | \"technique\",\n      \"reflex\": \"string (seulement si technique)\",\n      \"term\": \"string\",\n      \"level\": \"courant\" | \"soutenu\" | \"solennel\" | \"litteraire\",\n      \"definition\": \"string\",\n      \"context\": \"string\",\n      \"examples\": [\"string\", \"string\"],\n      \"functions\": [\"ouvrir\" | \"presenter\" | \"enchainer\" | \"illustrer\" | \"renforcer\" | \"nuancer\" | \"contredire\" | \"emouvoir\" | \"conclure\"],\n      \"author\": \"string (citations : vrai auteur, ou « Auteur inédit »)\",\n      \"work\": \"string (seulement si sûr)\",\n      \"anecdote\": \"string (seulement si fait réel et sûr)\",\n      \"synonyms\": [\"string\"],\n      \"distractors\": [\"string\", \"string\", \"string\"],\n      \"termDistractors\": [\"string\", \"string\", \"string\"]\n    }\n  ]\n}", "temperature": 0.8, "maxTokens": 10000}};
+const DAILY_PROMPTS = {
+  r1: {
+    system:
+      "Tu es un lexicographe francophone et un excellent pédagogue : tu sais expliquer les mots les plus rares avec des mots d'enfant.\nTu écris un français impeccable, précis et naturel.\nTu réponds TOUJOURS par un unique objet JSON valide, sans texte avant ni après, sans bloc de code.",
+    user: 'Propose 12 carte(s) de vocabulaire français.\n\nTypes acceptés : mots simples (un seul mot) ; expressions et locutions de plusieurs mots (ex. « à brûle-pourpoint », « tirer les marrons du feu »). Varie les types.\nNiveaux acceptés : courant, soutenu, litteraire, rare.\n- "courant" : connu de la plupart des locuteurs, mais pas banal.\n- "soutenu" : vocabulaire choisi, écrit soigné, discours formel.\n- "litteraire" : surtout présent en littérature, rare à l\'oral.\n- "rare" : peu usité, précieux ou vieilli, mais toujours compréhensible et utile à connaître.\nLe niveau décrit le MOT, jamais son explication : l\'explication est toujours simple.\nThème libre : varie les domaines.\n\nChoisis des termes INTÉRESSANTS, utiles et non banals, qui enrichissent réellement le vocabulaire d\'un adulte cultivé.\nTermes DÉJÀ connus, à ne JAMAIS proposer (ni variante orthographique) :\n__RHETOR_CONNUS__\n\nCLARTÉ ABSOLUE (règle prioritaire) : la définition et les exemples doivent être compris par un enfant de 7 ans.\n- Mots simples et courants, phrases courtes, une seule idée par phrase.\n- Aucun mot plus difficile que le terme expliqué ; ni jargon, ni tournure savante, ni abréviation.\n- Pas de définition « en cascade » qui renvoie à un autre mot compliqué (interdit : « pusillanime : qui manque de magnanimité »).\n- Les exemples montrent une scène concrète de la vie de tous les jours, qu\'un enfant peut imaginer.\n- Même pour un mot rare ou littéraire, c\'est le MOT qui est difficile, jamais son explication.\n  Exemple attendu — « pusillanime » : « Qui a peur de tout et n\'ose rien faire. » ; exemple : « Trop pusillanime, Léo n\'a jamais osé lever la main en classe. »\n\nRègles de qualité :\n1. Définition : courte, exacte, qui ne répète JAMAIS le terme ni un mot de sa famille. Va à l\'essentiel.\n2. Exemples : 2 phrase(s) naturelle(s), courte(s) et variée(s), qui MONTRENT le sens en contexte. Le terme y figure TEL QUEL ou correctement conjugué/accordé (au moins un exemple contient le terme exactement sous sa forme de base, pour un exercice « phrase à trou »). Interdit : phrases creuses du type « Ce mot est difficile » ou « Il a utilisé le mot X ».\n3. Expression idiomatique : donner le sens FIGURÉ (jamais la lecture littérale) et un exemple d\'emploi réel.\n4. "pos" : classe grammaticale abrégée à la française (ex. « nom masc. », « adj. », « verbe », « loc. verb. », « loc. adv. »).\n5. "distractors" : exactement 3 FAUSSES définitions plausibles, écrites aussi simplement que la vraie (même longueur, même ton), pour que la bonne réponse ne se repère pas à sa simplicité. Ni absurdes, ni trop proches de la vérité : aucune ne doit pouvoir être jugée correcte. Elles ne contiennent pas le terme.\n6. "termDistractors" : exactement 3 mots ou expressions français RÉELS, de même nature et de forme ou de niveau voisins, qui pourraient tromper, mais dont le sens ne correspond PAS à la définition. Jamais un synonyme du terme.\n7. "synonyms" : jusqu\'à 5 vrais synonymes dans le sens de la définition (pour une expression : expressions ou mots équivalents), du plus proche au plus lointain. "antonyms" : jusqu\'à 5 vrais contraires, du plus net au plus lointain ; liste plus courte, voire vide, s\'il n\'en existe pas. Jamais de mot approximatif pour remplir.\n8. N\'invente jamais un mot ni un sens. Ne donne ni registre ni étymologie.\n\nLongueurs MAXIMALES à respecter strictement (espaces compris) :\n- terme : 50 caractères ;\n- définition : 140 caractères ;\n- chaque exemple : 120 caractères, et exactement 2 exemple(s) ;\n- synonymes ("synonyms") : 5 au plus, seulement de vrais synonymes, du plus proche au plus lointain ;\n- contraires ("antonyms") : 5 au plus, seulement de vrais contraires (liste plus courte, voire vide, s\'il n\'en existe pas) ;\n- chaque fausse définition (distractors) : 140 caractères, de longueur proche de la vraie ;\n- chaque mot piège (termDistractors) : 50 caractères.\nPréfère toujours la formulation la plus courte et la plus claire.\n\nSchéma JSON exact attendu :\n{\n  "cards": [\n    {\n      "kind": "mot" | "expression",\n      "term": "string",\n      "pos": "string",\n      "level": "courant" | "soutenu" | "litteraire" | "rare",\n      "definition": "string",\n      "examples": ["string", "string"],\n      "synonyms": ["string"],\n      "antonyms": ["string"],\n      "distractors": ["string", "string", "string"],\n      "termDistractors": ["string", "string", "string"]\n    }\n  ]\n}',
+    temperature: 0.95,
+    maxTokens: 9000,
+  },
+  r2: {
+    system:
+      "Tu es un lexicographe francophone et un professeur d'élégance verbale : tu aides à remplacer les mots de tous les jours, familiers, argotiques ou vulgaires, par des façons plus soignées et plus élégantes de dire la même chose.\nLes mots vulgaires ou grossiers sont un sujet d'étude : tu les traites calmement, sans jugement ni censure, pour proposer mieux. Tu n'ajoutes jamais d'insulte visant une personne ou un groupe.\nTu écris un français impeccable, précis et naturel.\nTu réponds TOUJOURS par un unique objet JSON valide, sans texte avant ni après, sans bloc de code.",
+    user: 'Propose 12 carte(s) « Mieux dire » : pour chaque carte, un mot ou une phrase de tous les jours (le terme de départ) et des façons plus élégantes de dire la même chose.\n\nTypes de terme de départ acceptés : mots de tous les jours (un seul mot, ex. « manger », « bosser », « truc ») ; phrases et tournures de tous les jours (plusieurs mots, ex. « j’en ai marre », « ça me saoule », « se casser ») ; pièges du français (cartes "piege" : une faute courante à éviter, voir les règles des cartes « piège »). Varie les types.\nRegistres de départ acceptés : courant, familier, argot, vulgaire (les pièges sont toujours "courant").\nThème libre : varie les situations de la vie (travail, émotions, repas, argent, fatigue, disputes…).\n\nChoisis des termes de départ VRAIMENT employés au quotidien, ceux qu\'on a envie de remplacer pour mieux s\'exprimer (à l\'écrit, au travail, en public).\nTermes de départ DÉJÀ connus, à ne JAMAIS reproposer (ni variante) :\n__RHETOR_CONNUS__\n\nCLARTÉ (règle prioritaire) : le sens ("definition") et les exemples se comprennent immédiatement.\n- Mots simples, phrases courtes, une seule idée par phrase, scènes concrètes de la vie de tous les jours.\n- C\'est la façon de dire qui s\'élève, jamais l\'explication.\n\nRègles de qualité :\n1. "term" : le mot ou la phrase de TOUS LES JOURS, tel qu\'on le dit vraiment (verbe à l\'infinitif, phrase à la première personne si c\'en est une, ex. « j\'en ai marre »). Minuscule initiale.\n2. "level" : registre de ce mot de départ.\nRegistre du MOT DE DÉPART ("level") :\n- "courant" : mot de tous les jours, neutre mais plat (ex. « manger », « dire », « beaucoup »).\n- "familier" : relâché, oral (ex. « bosser », « un truc », « j\'en ai marre »).\n- "argot" : argot ou verlan (ex. « bouffer », « un keum », « se barrer »).\n- "vulgaire" : grossier ou cru (ex. « chier », « foutre le camp »).\n3. "definition" : le SENS, en une phrase courte et neutre, qui ne répète pas le terme (ex. « manger » → « Prendre de la nourriture. »).\n4. "synonyms" : les MOTS ÉLÉGANTS qui disent la même chose (un mot chacun, ou un mot composé / verbe pronominal comme « se sustenter »). Plus soignés que le terme, réellement employés à l\'écrit soigné ou à l\'oral soutenu, du plus usuel au plus recherché. Même sens, même nature grammaticale (un verbe → des verbes à l\'infinitif). Jamais plus familier que le terme, jamais un mot inventé ou ridicule de préciosité. Si une nuance compte, choisis le sens le plus courant du terme.\n5. "expressions" : des EXPRESSIONS ÉLÉGANTES de plusieurs mots qui disent la même chose (ex. « manger » → « passer à table », « prendre son repas », « se mettre à table »). Différentes des mots élégants, naturelles, jamais vulgaires.\n6. "examples" : 2 phrase(s) courte(s) qui montrent la version élégante EN SITUATION : chacune emploie UN des mots ou expressions élégants, tel quel ou correctement conjugué/accordé. Le premier exemple contient le PREMIER mot élégant exactement sous la forme donnée dans "synonyms" (pour un exercice « phrase à compléter »). N\'y mets jamais le terme de départ.\n7. "pos" : classe grammaticale abrégée à la française du terme (ex. « verbe », « nom masc. », « adj. », « loc. verb. », « phrase »).\n8. "distractors" : exactement 3 FAUX SENS plausibles, écrits aussi simplement que le vrai (même longueur, même ton). Aucun ne doit pouvoir être jugé correct. Ils ne contiennent pas le terme.\n9. "termDistractors" : exactement 3 mots ou expressions ÉLÉGANTS et RÉELS, de même nature que les mots élégants, qui pourraient tromper mais ne veulent PAS dire la même chose que le terme (ex. pour « manger » : « s\'enquérir », « se prélasser », « deviser »). Jamais un synonyme du terme.\n10. "masked" : SEULEMENT si "level" vaut "vulgaire" : le terme recopié avec les lettres intérieures du ou des mots grossiers remplacées par des astérisques, première et dernière lettre gardées (ex. « foutre le camp » → « f****e le camp »). Sinon, omets ce champ.\n11. N\'invente jamais un mot ni un sens.\n\nCARTES « PIÈGE » ("kind": "piege") : une faute de français courante et remarquée, à éviter. Les champs changent de sens :\n- "category" : "pleonasme" (idée répétée : « monter en haut »), "anglicisme" (calque de l\'anglais : « faire du sens »), "accord" (accord ou conjugaison fautifs : « si j\'aurais su », « les fleurs que j\'ai cueilli »), "confusion" (formes confondues : « près / prêt », « quand / quant »), "tournure" (construction fautive : « malgré que », « se rappeler de », « pallier à »).\n- "term" : la forme À ÉVITER, telle qu\'on l\'entend vraiment (ex. « Si j\'aurais su… », « au jour d\'aujourd\'hui »).\n- "synonyms" : la ou les formes CORRECTES à dire à la place (1 à 3, la plus naturelle d\'abord ; ex. « si j\'avais su », « aujourd\'hui », « à ce jour »).\n- "expressions" : liste vide.\n- "definition" : LE TRUC POUR RETENIR, en une phrase très courte et concrète (ex. « Pas de conditionnel après « si ». », « « Aujourd\'hui » contient déjà le jour. »).\n- "examples" : phrases courtes et CORRECTES ; le premier contient le premier élément de "synonyms" exactement.\n- "distractors" : 3 FAUX trucs plausibles (mauvaises explications de la règle).\n- "termDistractors" : 3 autres formes FAUTIVES ou maladroites, proches de la bonne, qui pourraient tromper (jamais correctes).\n- "level" : "courant" ; "pos" : la catégorie en clair (ex. « pléonasme ») ; pas de "masked".\nStyle : bref et net, comme une fiche mémo. Uniquement des fautes réellement fréquentes, avec une correction sûre.\n\nLongueurs MAXIMALES à respecter strictement (espaces compris) :\n- terme : 50 caractères ;\n- définition : 140 caractères ;\n- chaque exemple : 120 caractères, et exactement 2 exemple(s) ;\n- mots élégants (synonyms) : exactement 4 ;\n- expressions élégantes (expressions) : exactement 3, de 60 caractères au plus chacune ;\n- chaque faux sens (distractors) : 140 caractères, de longueur proche du vrai ;\n- chaque mot piège (termDistractors) : 50 caractères.\nPréfère toujours la formulation la plus courte et la plus claire.\n\nSchéma JSON exact attendu :\n{\n  "cards": [\n    {\n      "kind": "mot" | "expression" | "piege",\n      "category": "pleonasme" | "anglicisme" | "accord" | "confusion" | "tournure" (seulement si piege),\n      "term": "string",\n      "pos": "string",\n      "level": "courant" | "familier" | "argot" | "vulgaire",\n      "definition": "string",\n      "synonyms": ["string", "string", "string", "string"],\n      "expressions": ["string", "string", "string"],\n      "examples": ["string", "string"],\n      "distractors": ["string", "string", "string"],\n      "termDistractors": ["string", "string", "string"],\n      "masked": "string (seulement si vulgaire)"\n    }\n  ]\n}',
+    temperature: 0.95,
+    maxTokens: 9000,
+  },
+  r3: {
+    system:
+      "Tu es un spécialiste de l'art oratoire et de la langue française : professeur de rhétorique, plume de discours et grand lecteur.\nTu connais les citations célèbres, leurs vrais auteurs, les œuvres d'où elles viennent et les grands discours où elles ont servi, ainsi que les connecteurs et tournures qui structurent un discours.\nTu es rigoureux sur les sources : tu préfères dire que l'auteur est incertain plutôt que d'inventer.\nTu écris un français impeccable, précis et naturel.\nTu réponds TOUJOURS par un unique objet JSON valide, sans texte avant ni après, sans bloc de code.",
+    user: 'Propose 12 carte(s) pour enrichir un discours en français.\n\nTypes acceptés : formules sans auteur : connecteurs logiques, tournures et locutions utiles à l’oral (ex. « en dépit de », « au gré de », « à l’instar de ») ; citations réelles et attestées (auteurs, livres, discours célèbres). Varie les types.\n- "citation" : une phrase d\'un auteur, d\'un livre, d\'un discours ou d\'un personnage historique, connue et réellement attestée.\n- "formule" : une tournure, un connecteur logique ou une locution utile dans un discours (« en dépit de », « au gré de », « à l\'instar de », « aux grands maux les grands remèdes »…). Pas d\'auteur.\n- "technique" : une capsule mémo de prise de parole, pour réagir dans une situation précise (voir les règles des cartes « technique »). Pas d\'auteur.\nTons acceptés : courant, soutenu, solennel, litteraire.\n- "courant" : se dit dans presque tous les discours, même simples.\n- "soutenu" : discours soigné, réunion, présentation professionnelle.\n- "solennel" : cérémonie, hommage, discours officiel.\n- "litteraire" : tournure ou citation savante, d\'allure écrite.\nLe ton décrit la PHRASE, jamais son explication : l\'explication reste simple.\nThème libre : varie les moments du discours (ouvrir, enchaîner, contredire, conclure…) et les occasions.\n\nChoisis des phrases VRAIMENT UTILES à l\'oral, belles et percutantes, que l\'on peut placer naturellement dans un vrai discours. Évite les banalités.\nPhrases DÉJÀ connues, à ne JAMAIS proposer (ni variante) :\n__RHETOR_CONNUS__\n\nVÉRITÉ DES SOURCES (règle absolue) :\n- Ne donne QUE des citations réellement attestées, recopiées fidèlement. N\'invente jamais une citation, ni une variante « plus jolie ».\n- "author" : le vrai auteur, seulement si l\'attribution est sûre et reconnue. Si la citation est attribuée à plusieurs personnes, d\'origine populaire ou douteuse, écris exactement « Auteur inédit ». N\'attribue jamais une phrase à une célébrité par facilité.\n- "work" : l\'œuvre, le discours ou la source précise (avec l\'année si tu la connais), UNIQUEMENT si tu en es sûr. Sinon, n\'écris pas ce champ.\n- "anecdote" : seulement un fait historique réel et connu (qui, où, quand, pourquoi la phrase a marqué). Jamais d\'anecdote inventée ou embellie. S\'il n\'y en a pas de sûre, n\'écris pas ce champ.\n- Une formule n\'a ni "author" ni "work".\n- En cas de doute sur un fait, abstiens-toi : un champ vide vaut mieux qu\'une erreur.\n\nCLARTÉ ET BRIÈVETÉ (style fiche mémo) : le sens, le contexte et les exemples sont compris par tout le monde et se lisent d\'un coup d\'œil.\n- Mots simples, phrases courtes, une seule idée par phrase ; ni jargon ni abréviation, aucun remplissage.\n- Va à l\'essentiel : la phrase la plus courte qui dit tout.\n- C\'est la phrase à retenir qui peut être savante, jamais son explication.\n\nRègles de qualité :\n1. "term" : la phrase à retenir, exactement comme on la dit (la citation entre guillemets français « » ; une formule sans guillemets).\n2. "definition" (le sens) : ce que la phrase veut dire et l\'idée qu\'elle fait passer, en une ou deux phrases. Pour une formule : son sens et sa nuance (ex. « en dépit de » : malgré, avec une idée d\'obstacle surmonté).\n3. "context" : quand et dans quel type de discours l\'employer (ex. « Pour ouvrir un discours de remise de diplômes, quand on veut parler d\'avenir. »).\n4. "examples" : 2 phrase(s) de discours naturelle(s) et concrète(s), où la phrase est employée TELLE QUELLE (pour une citation : introduite comme on le ferait à l\'oral, ex. « Comme le disait Saint-Exupéry, … »). Au moins un exemple contient la phrase exactement, pour un exercice « phrase à trou ». Interdit : exemples creux.\n5. "functions" : 1 à 3 moments du discours où la phrase sert, parmi :\n- "ouvrir" : ouvrir un discours, capter l’attention, poser le sujet\n- "presenter" : présenter quelqu’un, lui rendre hommage, faire son portrait\n- "enchainer" : enchaîner deux idées, faire une transition\n- "illustrer" : illustrer une idée par une image ou un exemple\n- "renforcer" : aller dans le même sens, appuyer un argument\n- "nuancer" : nuancer, concéder, apporter une réserve\n- "contredire" : contredire, objecter, réfuter avec tact\n- "emouvoir" : émouvoir, toucher, inspirer\n- "conclure" : conclure, résumer, laisser une phrase qui marque\n6. "synonyms" : variantes ou formules proches de même sens (facultatif ; vide pour une citation).\n7. "distractors" : exactement 3 FAUX sens plausibles, de même longueur et de même ton que le vrai, ni absurdes ni trop proches : aucun ne doit pouvoir être jugé correct.\n8. "termDistractors" : exactement 3 AUTRES phrases réelles du même genre (autres citations ou formules de même allure), dont le sens ne correspond PAS au sens donné. Jamais une variante de la bonne réponse.\n\nCARTES « TECHNIQUE » ("kind": "technique") : une capsule mémo de prise de parole, très brève. Les champs changent de sens :\n- "term" : la SITUATION, vécue à la première personne, en quelques mots (ex. « Parler à l\'improviste », « Un mot m\'échappe », « On me pique », « Faire un reproche », « Me présenter en 30 s », « Mes idées s\'enchaînent mal », « Je remplis les silences »).\n- "reflex" : le RÉFLEXE en un seul verbe à l\'infinitif (ex. « Structurer », « Contourner », « Retourner », « Cadrer », « Intriguer », « Relier », « Épurer »).\n- "definition" : la CLÉ, une formule courte et mémorisable de 2 à 6 mots (ex. « Avis, raison, exemple », « Le définir sans le nommer », « Reprendre son mot en question », « Fait, impact, attente », « Base, relief, moteur », « Une pause plutôt qu\'un tic »).\n- "examples" : 2 à 3 exemples TRÈS courts qui appliquent la clé, chacun préfixé par l\'étape quand la clé en a (ex. « Avis : « Je suis plutôt favorable au télétravail. » », « Raison : « Ça me rend plus productif. » ») ou sous la forme « réplique → réponse » (ex. « « Tu manques d\'ambition. » → « Depuis quand être réaliste, c\'est manquer d\'ambition ? » »).\n- "context" : une phrase courte qui dit quand s\'en servir.\n- "functions" : 1 à 2 moments du discours concernés.\n- "distractors" : 3 FAUSSES clés plausibles, de même forme et de même longueur que la vraie.\n- "termDistractors" : 3 AUTRES situations de prise de parole, de même forme, auxquelles cette clé ne répond pas.\n- Ni "author", ni "work", ni "anecdote", ni "synonyms". "level" : "courant" ou "soutenu".\nDes techniques concrètes, éprouvées et applicables tout de suite, comme dans une fiche de formateur en prise de parole.\n\nLongueurs MAXIMALES à respecter strictement (espaces compris) :\n- phrase (term) : 180 caractères ;\n- sens (definition) : 200 caractères ;\n- contexte (context) : 200 caractères ;\n- anecdote : 400 caractères ;\n- chaque exemple : 180 caractères, et exactement 2 exemple(s) (technique : 2 ou 3, une par étape de la clé) ;\n- variantes (synonyms) : 2 au plus ;\n- chaque faux sens (distractors) : 200 caractères, de longueur proche de la vraie ;\n- chaque phrase piège (termDistractors) : 180 caractères.\nPréfère toujours la formulation la plus courte et la plus claire.\n\nSchéma JSON exact attendu :\n{\n  "cards": [\n    {\n      "kind": "citation" | "formule" | "technique",\n      "reflex": "string (seulement si technique)",\n      "term": "string",\n      "level": "courant" | "soutenu" | "solennel" | "litteraire",\n      "definition": "string",\n      "context": "string",\n      "examples": ["string", "string"],\n      "functions": ["ouvrir" | "presenter" | "enchainer" | "illustrer" | "renforcer" | "nuancer" | "contredire" | "emouvoir" | "conclure"],\n      "author": "string (citations : vrai auteur, ou « Auteur inédit »)",\n      "work": "string (seulement si sûr)",\n      "anecdote": "string (seulement si fait réel et sûr)",\n      "synonyms": ["string"],\n      "distractors": ["string", "string", "string"],\n      "termDistractors": ["string", "string", "string"]\n    }\n  ]\n}',
+    temperature: 0.8,
+    maxTokens: 10000,
+  },
+};
 
 const normTerm = (t) =>
-  String(t ?? '')
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
+  String(t ?? "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
     .toLowerCase()
-    .replace(/[^a-z0-9]+/g, ' ')
+    .replace(/[^a-z0-9]+/g, " ")
     .trim();
 
 /** Champs de contenu seulement (rien de personnel : ni révisions, ni dossiers…). */
-const PRIVATE_FIELDS = ['id', 'srs', 'stats', 'createdAt', 'updatedAt', 'favorite', 'tags', 'folderId', 'pendingCompletion', 'builtin', 'videoRef', 'source', 'dailyKey'];
+const PRIVATE_FIELDS = [
+  "id",
+  "srs",
+  "stats",
+  "createdAt",
+  "updatedAt",
+  "favorite",
+  "tags",
+  "folderId",
+  "pendingCompletion",
+  "builtin",
+  "videoRef",
+  "source",
+  "dailyKey",
+];
 function contentOf(card) {
   const out = {};
-  for (const [k, v] of Object.entries(card ?? {})) if (!PRIVATE_FIELDS.includes(k)) out[k] = v;
+  for (const [k, v] of Object.entries(card ?? {}))
+    if (!PRIVATE_FIELDS.includes(k)) out[k] = v;
   return out;
 }
 
 async function chatJSON(env, system, user, maxTokens = 12_000) {
-  let last = 'IA indisponible';
+  let last = "IA indisponible";
   for (const u of chatUpstreams(env)) {
     try {
       const res = await fetch(u.url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${u.key}` },
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${u.key}`,
+        },
         body: JSON.stringify({
           model: u.model,
           messages: [
-            { role: 'system', content: system },
-            { role: 'user', content: user },
+            { role: "system", content: system },
+            { role: "user", content: user },
           ],
           temperature: 0.9,
           max_tokens: maxTokens,
-          response_format: { type: 'json_object' },
-          ...(u.gemini ? {} : /gpt-oss/.test(u.model) ? { reasoning_effort: 'low' } : {}),
+          response_format: { type: "json_object" },
+          ...(u.gemini
+            ? {}
+            : /gpt-oss/.test(u.model)
+              ? { reasoning_effort: "low" }
+              : {}),
         }),
         signal: AbortSignal.timeout(28_000),
       });
@@ -1018,9 +1256,9 @@ async function chatJSON(env, system, user, maxTokens = 12_000) {
         continue;
       }
       const data = await res.json();
-      const text = String(data.choices?.[0]?.message?.content ?? '')
-        .replace(/^\s*```(?:json)?/i, '')
-        .replace(/```\s*$/, '')
+      const text = String(data.choices?.[0]?.message?.content ?? "")
+        .replace(/^\s*```(?:json)?/i, "")
+        .replace(/```\s*$/, "")
         .trim();
       return JSON.parse(text);
     } catch (e) {
@@ -1035,27 +1273,50 @@ async function fillDailyQueue(env, app, minCount = 12) {
   const db = env.DB;
   const lockKey = `daily_fill_${app}`;
   const now = Date.now();
-  const lock = Number((await db.prepare(`SELECT v FROM meta WHERE k=?`).bind(lockKey).first())?.v ?? 0);
+  const lock = Number(
+    (await db.prepare(`SELECT v FROM meta WHERE k=?`).bind(lockKey).first())
+      ?.v ?? 0,
+  );
   if (now - lock < 50_000) return 0;
-  await db.prepare(`INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)`).bind(lockKey, String(now)).run();
+  await db
+    .prepare(`INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)`)
+    .bind(lockKey, String(now))
+    .run();
   try {
     const tpl = DAILY_PROMPTS[app];
     const known = (
-      await db.prepare(`SELECT term FROM daily_terms WHERE app=? ORDER BY rowid DESC LIMIT 400`).bind(app).all()
+      await db
+        .prepare(
+          `SELECT term FROM daily_terms WHERE app=? ORDER BY rowid DESC LIMIT 400`,
+        )
+        .bind(app)
+        .all()
     ).results.map((r) => r.term);
     const user = tpl.user
-      .replace(/Propose \d+ carte\(s\)/, `Propose ${Math.max(minCount, 10)} carte(s)`)
-      .replace('__RHETOR_CONNUS__', known.length ? known.join(' | ') : '(aucun)');
+      .replace(
+        /Propose \d+ carte\(s\)/,
+        `Propose ${Math.max(minCount, 10)} carte(s)`,
+      )
+      .replace(
+        "__RHETOR_CONNUS__",
+        known.length ? known.join(" | ") : "(aucun)",
+      );
     const data = await chatJSON(env, tpl.system, user, tpl.maxTokens ?? 12_000);
     const cards = Array.isArray(data?.cards) ? data.cards : [];
     let added = 0;
     for (const c of cards) {
       const term = normTerm(c?.term);
-      if (!term || typeof c?.definition !== 'string' || !c.definition.trim()) continue;
-      const ins = await db.prepare(`INSERT OR IGNORE INTO daily_terms (app, term) VALUES (?, ?)`).bind(app, term).run();
+      if (!term || typeof c?.definition !== "string" || !c.definition.trim())
+        continue;
+      const ins = await db
+        .prepare(`INSERT OR IGNORE INTO daily_terms (app, term) VALUES (?, ?)`)
+        .bind(app, term)
+        .run();
       if (ins.meta.changes !== 1) continue;
       await db
-        .prepare(`INSERT INTO daily_queue (app, term, card, source, added_at, added_by) VALUES (?, ?, ?, 'ia', ?, 'IA')`)
+        .prepare(
+          `INSERT INTO daily_queue (app, term, card, source, added_at, added_by) VALUES (?, ?, ?, 'ia', ?, 'IA')`,
+        )
         .bind(app, term, JSON.stringify(contentOf(c)), Date.now())
         .run();
       added += 1;
@@ -1070,7 +1331,9 @@ const QUEUE_ORDER = `ORDER BY CASE source WHEN 'equipe' THEN 0 ELSE 1 END, id`;
 
 async function queueCount(db, app) {
   const r = await db
-    .prepare(`SELECT COUNT(*) AS n, COALESCE(SUM(source='equipe'), 0) AS team FROM daily_queue WHERE app=?`)
+    .prepare(
+      `SELECT COUNT(*) AS n, COALESCE(SUM(source='equipe'), 0) AS team FROM daily_queue WHERE app=?`,
+    )
     .bind(app)
     .first();
   return { n: r?.n ?? 0, team: r?.team ?? 0 };
@@ -1079,29 +1342,58 @@ async function queueCount(db, app) {
 /** Les 10 cartes du jour d'une app : prises dans la file (équipe d'abord), sinon préparées par l'IA. */
 async function dailyCards(ctx, app, day) {
   const db = ctx.env.DB;
-  const sent = await db.prepare(`SELECT cards FROM daily_sent WHERE day=? AND app=?`).bind(day, app).first();
+  const sent = await db
+    .prepare(`SELECT cards FROM daily_sent WHERE day=? AND app=?`)
+    .bind(day, app)
+    .first();
   if (sent) return JSON.parse(sent.cards);
   let rows = (
-    await db.prepare(`SELECT id, card, source FROM daily_queue WHERE app=? ${QUEUE_ORDER} LIMIT ?`).bind(app, DAILY_COUNT).all()
+    await db
+      .prepare(
+        `SELECT id, card, source FROM daily_queue WHERE app=? ${QUEUE_ORDER} LIMIT ?`,
+      )
+      .bind(app, DAILY_COUNT)
+      .all()
   ).results;
   if (rows.length < DAILY_COUNT) {
     await fillDailyQueue(ctx.env, app, DAILY_COUNT + 2).catch(() => 0);
     rows = (
-      await db.prepare(`SELECT id, card, source FROM daily_queue WHERE app=? ${QUEUE_ORDER} LIMIT ?`).bind(app, DAILY_COUNT).all()
+      await db
+        .prepare(
+          `SELECT id, card, source FROM daily_queue WHERE app=? ${QUEUE_ORDER} LIMIT ?`,
+        )
+        .bind(app, DAILY_COUNT)
+        .all()
     ).results;
   }
   if (!rows.length) return [];
   const cards = rows.map((r) => ({ ...JSON.parse(r.card), origin: r.source }));
-  const team = rows.filter((r) => r.source === 'equipe').length;
+  const team = rows.filter((r) => r.source === "equipe").length;
   const ins = await db
-    .prepare(`INSERT OR IGNORE INTO daily_sent (day, app, cards, team, ia, sent_at) VALUES (?, ?, ?, ?, ?, ?)`)
+    .prepare(
+      `INSERT OR IGNORE INTO daily_sent (day, app, cards, team, ia, sent_at) VALUES (?, ?, ?, ?, ?, ?)`,
+    )
     .bind(day, app, JSON.stringify(cards), team, rows.length - team, Date.now())
     .run();
   if (ins.meta.changes === 1)
-    await db.prepare(`DELETE FROM daily_queue WHERE id IN (${rows.map(() => '?').join(',')})`).bind(...rows.map((r) => r.id)).run();
-  else return JSON.parse((await db.prepare(`SELECT cards FROM daily_sent WHERE day=? AND app=?`).bind(day, app).first()).cards);
+    await db
+      .prepare(
+        `DELETE FROM daily_queue WHERE id IN (${rows.map(() => "?").join(",")})`,
+      )
+      .bind(...rows.map((r) => r.id))
+      .run();
+  else
+    return JSON.parse(
+      (
+        await db
+          .prepare(`SELECT cards FROM daily_sent WHERE day=? AND app=?`)
+          .bind(day, app)
+          .first()
+      ).cards,
+    );
   // La file s'amenuise : l'IA prépare la suite en arrière-plan.
-  if ((await queueCount(db, app)).n < DAILY_LOW) ctx.waitUntil(fillDailyQueue(ctx.env, app).catch(() => 0));
+  if ((await queueCount(db, app)).n < DAILY_LOW)
+    ctx.waitUntil(fillDailyQueue(ctx.env, app).catch(() => 0));
   return cards;
 }
 
@@ -1111,24 +1403,27 @@ async function body(request) {
   try {
     return await request.json();
   } catch {
-    throw new HttpError(400, 'Requête illisible.');
+    throw new HttpError(400, "Requête illisible.");
   }
 }
 
 function appOf(v) {
-  if (!APPS.includes(v)) throw new HttpError(400, 'App inconnue.');
+  if (!APPS.includes(v)) throw new HttpError(400, "App inconnue.");
   return v;
 }
 
 function cleanName(v) {
-  const name = String(v ?? '')
-    .normalize('NFC')
-    .replace(/\s+/g, ' ')
+  const name = String(v ?? "")
+    .normalize("NFC")
+    .replace(/\s+/g, " ")
     .trim();
   if (name.length < 2 || name.length > 24)
-    throw new HttpError(400, 'Le nom doit compter de 2 à 24 caractères.');
+    throw new HttpError(400, "Le nom doit compter de 2 à 24 caractères.");
   if (!/^[\p{L}\p{N}][\p{L}\p{N} .'’_-]*$/u.test(name))
-    throw new HttpError(400, 'Lettres, chiffres, espaces, points, tirets et apostrophes seulement.');
+    throw new HttpError(
+      400,
+      "Lettres, chiffres, espaces, points, tirets et apostrophes seulement.",
+    );
   return name;
 }
 
@@ -1138,15 +1433,15 @@ async function playerOf(db, uid) {
 
 const routes = {
   /** Rappel quotidien : abonner cet appareil (heure locale convertie en minute UTC). */
-  'POST push/subscribe': async (ctx, user, request) => {
+  "POST push/subscribe": async (ctx, user, request) => {
     const b = await body(request);
     const app = appOf(b.app);
-    const endpoint = String(b.endpoint ?? '');
+    const endpoint = String(b.endpoint ?? "");
     const minute = Number(b.minute);
     if (!/^https:\/\//.test(endpoint) || endpoint.length > 1000)
-      throw new HttpError(400, 'Abonnement invalide.');
+      throw new HttpError(400, "Abonnement invalide.");
     if (!Number.isInteger(minute) || minute < 0 || minute >= 1440)
-      throw new HttpError(400, 'Heure invalide.');
+      throw new HttpError(400, "Heure invalide.");
     await ctx.env.DB.prepare(
       `INSERT INTO push_subs (endpoint, uid, app, minute, created_at) VALUES (?, ?, ?, ?, ?)
        ON CONFLICT(endpoint) DO UPDATE SET uid=excluded.uid, app=excluded.app, minute=excluded.minute`,
@@ -1156,23 +1451,36 @@ const routes = {
     return { ok: true };
   },
 
-  'POST push/unsubscribe': async (ctx, user, request) => {
-    const endpoint = String((await body(request)).endpoint ?? '');
-    await ctx.env.DB.prepare(`DELETE FROM push_subs WHERE endpoint=? AND uid=?`).bind(endpoint, user.uid).run();
+  "POST push/unsubscribe": async (ctx, user, request) => {
+    const endpoint = String((await body(request)).endpoint ?? "");
+    await ctx.env.DB.prepare(`DELETE FROM push_subs WHERE endpoint=? AND uid=?`)
+      .bind(endpoint, user.uid)
+      .run();
     return { ok: true };
   },
 
   /** Essai de 7 jours, une seule fois par compte, à la première connexion. */
-  'POST trial/start': async (ctx, user) => {
+  "POST trial/start": async (ctx, user) => {
     const db = ctx.env.DB;
-    if (await db.prepare(`SELECT 1 FROM trials WHERE uid=?`).bind(user.uid).first())
+    if (
+      await db
+        .prepare(`SELECT 1 FROM trials WHERE uid=?`)
+        .bind(user.uid)
+        .first()
+    )
       return { ok: false, used: true };
     const cur = await readAccess(ctx.env, user.uid);
     if (cur && (cur.active || cur.until)) {
-      await db.prepare(`INSERT OR IGNORE INTO trials (uid, created_at) VALUES (?, ?)`).bind(user.uid, Date.now()).run();
+      await db
+        .prepare(`INSERT OR IGNORE INTO trials (uid, created_at) VALUES (?, ?)`)
+        .bind(user.uid, Date.now())
+        .run();
       return { ok: false, used: true };
     }
-    const ins = await db.prepare(`INSERT OR IGNORE INTO trials (uid, created_at) VALUES (?, ?)`).bind(user.uid, Date.now()).run();
+    const ins = await db
+      .prepare(`INSERT OR IGNORE INTO trials (uid, created_at) VALUES (?, ?)`)
+      .bind(user.uid, Date.now())
+      .run();
     if (ins.meta.changes !== 1) return { ok: false, used: true };
     const until = Date.now() + 7 * DAY_MS;
     await writeAccess(ctx.env, user.uid, {
@@ -1187,10 +1495,13 @@ const routes = {
   },
 
   /** Payer l'accès (1 an). En bêta (par défaut), l'activation est offerte. */
-  'POST pay/start': async (ctx, user) => {
-    const mode = ctx.env.PAYMENT_MODE || 'beta';
-    if (mode !== 'beta')
-      throw new HttpError(501, 'Le paiement Mobile Money arrive bientôt : écris-nous sur WhatsApp en attendant.');
+  "POST pay/start": async (ctx, user) => {
+    const mode = ctx.env.PAYMENT_MODE || "beta";
+    if (mode !== "beta")
+      throw new HttpError(
+        501,
+        "Le paiement Mobile Money arrive bientôt : écris-nous sur WhatsApp en attendant.",
+      );
     const until = await extendAccess(ctx.env, user.uid, 365, {
       trial: false,
       beta: true,
@@ -1207,65 +1518,98 @@ const routes = {
     return {
       ok: true,
       mode,
-      until: rewarded ? (await readAccess(ctx.env, user.uid))?.until ?? until : until,
+      until: rewarded
+        ? ((await readAccess(ctx.env, user.uid))?.until ?? until)
+        : until,
       receipt: { id, amount: 0, price: PRICE_FCFA, date: Date.now() },
       referralBonus: rewarded,
     };
   },
 
   /** Mon code de parrainage et mes filleuls. */
-  'GET referral/me': async (ctx, user) => {
+  "GET referral/me": async (ctx, user) => {
     const db = ctx.env.DB;
     const code = await referralCode(db, user.uid);
     const counts = await db
-      .prepare(`SELECT COUNT(*) AS n, COALESCE(SUM(rewarded), 0) AS paid FROM referrals WHERE referrer=?`)
+      .prepare(
+        `SELECT COUNT(*) AS n, COALESCE(SUM(rewarded), 0) AS paid FROM referrals WHERE referrer=?`,
+      )
       .bind(user.uid)
       .first();
     return { code, invited: counts?.n ?? 0, rewarded: counts?.paid ?? 0 };
   },
 
   /** Rattacher ce compte à un parrain (avant son premier paiement). */
-  'POST referral/claim': async (ctx, user, request) => {
-    const code = String((await body(request)).code ?? '').trim().toUpperCase();
+  "POST referral/claim": async (ctx, user, request) => {
+    const code = String((await body(request)).code ?? "")
+      .trim()
+      .toUpperCase();
     const db = ctx.env.DB;
-    const owner = await db.prepare(`SELECT uid FROM referral_codes WHERE code=?`).bind(code).first();
-    if (!owner) throw new HttpError(404, 'Code de parrainage inconnu.');
-    if (owner.uid === user.uid) throw new HttpError(400, 'C’est ton propre code.');
-    if (await db.prepare(`SELECT 1 FROM payments WHERE uid=? LIMIT 1`).bind(user.uid).first())
-      return { ok: false, reason: 'already-paid' };
-    await db.prepare(`INSERT OR IGNORE INTO referrals (referee, referrer, created_at) VALUES (?, ?, ?)`)
+    const owner = await db
+      .prepare(`SELECT uid FROM referral_codes WHERE code=?`)
+      .bind(code)
+      .first();
+    if (!owner) throw new HttpError(404, "Code de parrainage inconnu.");
+    if (owner.uid === user.uid)
+      throw new HttpError(400, "C’est ton propre code.");
+    if (
+      await db
+        .prepare(`SELECT 1 FROM payments WHERE uid=? LIMIT 1`)
+        .bind(user.uid)
+        .first()
+    )
+      return { ok: false, reason: "already-paid" };
+    await db
+      .prepare(
+        `INSERT OR IGNORE INTO referrals (referee, referrer, created_at) VALUES (?, ?, ?)`,
+      )
       .bind(user.uid, owner.uid, Date.now())
       .run();
     return { ok: true };
   },
 
   /** Mon quota d'IA du jour (IA de l'équipe). */
-  'GET ai/quota': async (ctx, user) => {
+  "GET ai/quota": async (ctx, user) => {
     const used = await quotaUsed(ctx.env.DB, user.uid, dayKey());
-    const show = ['cards', 'oral', 'useit'];
+    const show = ["cards", "oral", "useit"];
     return {
       premium: !!user.active,
-      quota: Object.fromEntries(show.map((k) => [k, { used: used[k] ?? 0, limit: AI_LIMITS[k] }])),
+      quota: Object.fromEntries(
+        show.map((k) => [k, { used: used[k] ?? 0, limit: AI_LIMITS[k] }]),
+      ),
     };
   },
 
   /** Les 10 cartes du jour de l'app (les mêmes pour tout le monde, sans IA côté appareil). */
-  'GET daily': async (ctx, user, request) => {
-    const app = appOf(new URL(request.url).searchParams.get('app'));
+  "GET daily": async (ctx, user, request) => {
+    const app = appOf(new URL(request.url).searchParams.get("app"));
     const day = dayKey();
     return { day, cards: await dailyCards(ctx, app, day) };
   },
 
   /** Équipe : file d'attente, historique et alertes des cartes du jour. */
-  'GET admin/daily': async (ctx, user, request) => {
+  "GET admin/daily": async (ctx, user, request) => {
     requireEditor(user);
-    const app = appOf(new URL(request.url).searchParams.get('app'));
+    const app = appOf(new URL(request.url).searchParams.get("app"));
     const db = ctx.env.DB;
     const today = dayKey();
     const [queue, history, sentToday] = await Promise.all([
-      db.prepare(`SELECT id, card, source, added_at, added_by FROM daily_queue WHERE app=? ${QUEUE_ORDER} LIMIT 500`).bind(app).all(),
-      db.prepare(`SELECT day, cards, team, ia, sent_at FROM daily_sent WHERE app=? ORDER BY day DESC LIMIT 60`).bind(app).all(),
-      db.prepare(`SELECT 1 FROM daily_sent WHERE app=? AND day=?`).bind(app, today).first(),
+      db
+        .prepare(
+          `SELECT id, card, source, added_at, added_by FROM daily_queue WHERE app=? ${QUEUE_ORDER} LIMIT 500`,
+        )
+        .bind(app)
+        .all(),
+      db
+        .prepare(
+          `SELECT day, cards, team, ia, sent_at FROM daily_sent WHERE app=? ORDER BY day DESC LIMIT 60`,
+        )
+        .bind(app)
+        .all(),
+      db
+        .prepare(`SELECT 1 FROM daily_sent WHERE app=? AND day=?`)
+        .bind(app, today)
+        .first(),
     ]);
     const { n, team } = await queueCount(db, app);
     const last = history.results[0];
@@ -1277,13 +1621,24 @@ const routes = {
       daysLeft: Math.floor(n / DAILY_COUNT),
       teamDaysLeft: Math.floor(team / DAILY_COUNT),
       relay: !!last && last.ia > 0,
-      queue: queue.results.map((q) => ({ id: q.id, card: JSON.parse(q.card), source: q.source, addedAt: q.added_at, addedBy: q.added_by })),
-      history: history.results.map((h) => ({ day: h.day, team: h.team, ia: h.ia, cards: JSON.parse(h.cards) })),
+      queue: queue.results.map((q) => ({
+        id: q.id,
+        card: JSON.parse(q.card),
+        source: q.source,
+        addedAt: q.added_at,
+        addedBy: q.added_by,
+      })),
+      history: history.results.map((h) => ({
+        day: h.day,
+        team: h.team,
+        ia: h.ia,
+        cards: JSON.parse(h.cards),
+      })),
     };
   },
 
   /** Équipe : ajouter des cartes à la file (à la suite des cartes de l'équipe). */
-  'POST admin/daily/add': async (ctx, user, request) => {
+  "POST admin/daily/add": async (ctx, user, request) => {
     requireEditor(user);
     const b = await body(request);
     const app = appOf(b.app);
@@ -1293,15 +1648,26 @@ const routes = {
     const skipped = [];
     for (const c of cards) {
       const term = normTerm(c?.term);
-      if (!term || typeof c?.definition !== 'string') continue;
-      const ins = await db.prepare(`INSERT OR IGNORE INTO daily_terms (app, term) VALUES (?, ?)`).bind(app, term).run();
+      if (!term || typeof c?.definition !== "string") continue;
+      const ins = await db
+        .prepare(`INSERT OR IGNORE INTO daily_terms (app, term) VALUES (?, ?)`)
+        .bind(app, term)
+        .run();
       if (ins.meta.changes !== 1) {
         skipped.push(String(c.term));
         continue;
       }
       await db
-        .prepare(`INSERT INTO daily_queue (app, term, card, source, added_at, added_by) VALUES (?, ?, ?, 'equipe', ?, ?)`)
-        .bind(app, term, JSON.stringify(contentOf(c)), Date.now(), user.email || user.name || 'équipe')
+        .prepare(
+          `INSERT INTO daily_queue (app, term, card, source, added_at, added_by) VALUES (?, ?, ?, 'equipe', ?, ?)`,
+        )
+        .bind(
+          app,
+          term,
+          JSON.stringify(contentOf(c)),
+          Date.now(),
+          user.email || user.name || "équipe",
+        )
         .run();
       added += 1;
     }
@@ -1309,51 +1675,76 @@ const routes = {
   },
 
   /** Équipe : retirer des cartes de la file (le mot pourra revenir plus tard). */
-  'POST admin/daily/remove': async (ctx, user, request) => {
+  "POST admin/daily/remove": async (ctx, user, request) => {
     requireEditor(user);
     const b = await body(request);
     const app = appOf(b.app);
-    const ids = (Array.isArray(b.ids) ? b.ids : []).map(Number).filter(Number.isInteger).slice(0, 500);
+    const ids = (Array.isArray(b.ids) ? b.ids : [])
+      .map(Number)
+      .filter(Number.isInteger)
+      .slice(0, 500);
     if (!ids.length) return { removed: 0 };
     const db = ctx.env.DB;
-    const marks = ids.map(() => '?').join(',');
-    const rows = (await db.prepare(`SELECT term FROM daily_queue WHERE app=? AND id IN (${marks})`).bind(app, ...ids).all()).results;
-    await db.prepare(`DELETE FROM daily_queue WHERE app=? AND id IN (${marks})`).bind(app, ...ids).run();
-    for (const r of rows) await db.prepare(`DELETE FROM daily_terms WHERE app=? AND term=?`).bind(app, r.term).run();
+    const marks = ids.map(() => "?").join(",");
+    const rows = (
+      await db
+        .prepare(
+          `SELECT term FROM daily_queue WHERE app=? AND id IN (${marks})`,
+        )
+        .bind(app, ...ids)
+        .all()
+    ).results;
+    await db
+      .prepare(`DELETE FROM daily_queue WHERE app=? AND id IN (${marks})`)
+      .bind(app, ...ids)
+      .run();
+    for (const r of rows)
+      await db
+        .prepare(`DELETE FROM daily_terms WHERE app=? AND term=?`)
+        .bind(app, r.term)
+        .run();
     return { removed: rows.length };
   },
 
   /** Équipe : corriger une carte de la file avant son envoi. */
-  'POST admin/daily/update': async (ctx, user, request) => {
+  "POST admin/daily/update": async (ctx, user, request) => {
     requireEditor(user);
     const b = await body(request);
     const app = appOf(b.app);
     const id = Number(b.id);
-    if (!Number.isInteger(id) || typeof b.card?.term !== 'string') throw new HttpError(400, 'Carte invalide.');
-    await ctx.env.DB.prepare(`UPDATE daily_queue SET card=? WHERE app=? AND id=?`).bind(JSON.stringify(contentOf(b.card)), app, id).run();
+    if (!Number.isInteger(id) || typeof b.card?.term !== "string")
+      throw new HttpError(400, "Carte invalide.");
+    await ctx.env.DB.prepare(
+      `UPDATE daily_queue SET card=? WHERE app=? AND id=?`,
+    )
+      .bind(JSON.stringify(contentOf(b.card)), app, id)
+      .run();
     return { ok: true };
   },
 
   /** Équipe : demander à l'IA de préparer 10 cartes de plus dans la file. */
-  'POST admin/daily/generate': async (ctx, user, request) => {
+  "POST admin/daily/generate": async (ctx, user, request) => {
     requireEditor(user);
     const app = appOf((await body(request)).app);
     return { added: await fillDailyQueue(ctx.env, app, 12) };
   },
 
   /** Mon nom de joueur, l'état de mes examens du jour et le compte à rebours. */
-  'GET me': async (ctx, user) => {
+  "GET me": async (ctx, user) => {
     const db = ctx.env.DB;
     const day = dayKey();
     const player = await playerOf(db, user.uid);
     const atts = await db
-      .prepare(`SELECT app, cur, submitted_at, score, correct FROM attempts WHERE day=? AND uid=?`)
+      .prepare(
+        `SELECT app, cur, submitted_at, score, correct FROM attempts WHERE day=? AND uid=?`,
+      )
       .bind(day, user.uid)
       .all();
     const today = {};
     const free = {};
     if (!user.active)
-      for (const app of APPS) free[app] = await freeUsedOn(db, user.uid, app, day);
+      for (const app of APPS)
+        free[app] = await freeUsedOn(db, user.uid, app, day);
     for (const a of atts.results)
       today[a.app] = a.submitted_at
         ? { done: true, score: a.score, correct: a.correct }
@@ -1367,14 +1758,19 @@ const routes = {
       // Version gratuite : jour déjà utilisé cette semaine (par app) et fin de la semaine.
       freeUsed: user.active ? null : free,
       nextWeekInMs: nextWeekInMs(day),
-      suggestedName: (user.name || '').split(/\s+/)[0] || '',
+      suggestedName: (user.name || "").split(/\s+/)[0] || "",
       today,
-      rules: { count: COUNT, timeMs: TIME_MS, basePoints: BASE_POINTS, speedPoints: SPEED_POINTS },
+      rules: {
+        count: COUNT,
+        timeMs: TIME_MS,
+        basePoints: BASE_POINTS,
+        speedPoints: SPEED_POINTS,
+      },
     };
   },
 
   /** Choisir ou changer son nom affiché dans les classements. */
-  'POST name': async (ctx, user, request) => {
+  "POST name": async (ctx, user, request) => {
     const name = cleanName((await body(request)).name);
     const now = Date.now();
     await ctx.env.DB.prepare(
@@ -1387,11 +1783,11 @@ const routes = {
   },
 
   /** L'examen du jour est-il prêt ? (le prépare au besoin) */
-  'GET exam': async (ctx, user, request) => {
-    const app = appOf(new URL(request.url).searchParams.get('app'));
+  "GET exam": async (ctx, user, request) => {
+    const app = appOf(new URL(request.url).searchParams.get("app"));
     const day = dayKey();
     const exam = await examOf(ctx, day, app);
-    if (exam.status === 'ready') await prepareAhead(ctx, addDays(day, 1), app);
+    if (exam.status === "ready") await prepareAhead(ctx, addDays(day, 1), app);
     const att = await ctx.env.DB.prepare(
       `SELECT * FROM attempts WHERE day=? AND app=? AND uid=?`,
     )
@@ -1405,21 +1801,25 @@ const routes = {
   },
 
   /** Commencer (ou reprendre) l'examen : renvoie la question en cours, sans sa réponse. */
-  'POST start': async (ctx, user, request) => {
+  "POST start": async (ctx, user, request) => {
     const app = appOf((await body(request)).app);
     const db = ctx.env.DB;
     if (!(await playerOf(db, user.uid)))
-      throw new HttpError(409, 'Choisis d’abord ton nom de joueur.', { needName: true });
+      throw new HttpError(409, "Choisis d’abord ton nom de joueur.", {
+        needName: true,
+      });
     const day = dayKey();
     const exam = await examOf(ctx, day, app);
-    if (exam.status !== 'ready')
-      throw new HttpError(425, 'L’examen du jour se prépare…', { preparing: true });
+    if (exam.status !== "ready")
+      throw new HttpError(425, "L’examen du jour se prépare…", {
+        preparing: true,
+      });
     if (!user.active) {
       const used = await freeUsedOn(db, user.uid, app, day);
       if (used)
         throw new HttpError(
           402,
-          'Version gratuite : un examen par semaine. Active ton compte pour jouer tous les jours.',
+          "Version gratuite : un examen par semaine. Active ton compte pour jouer tous les jours.",
           { needPremium: true, usedOn: used, nextWeekInMs: nextWeekInMs(day) },
         );
     }
@@ -1449,7 +1849,15 @@ const routes = {
         .prepare(
           `UPDATE attempts SET cur=?, q_at=?, answers=?, duration=? WHERE day=? AND app=? AND uid=?`,
         )
-        .bind(s.cur, s.q_at, JSON.stringify(s.answers), s.duration, day, app, user.uid)
+        .bind(
+          s.cur,
+          s.q_at,
+          JSON.stringify(s.answers),
+          s.duration,
+          day,
+          app,
+          user.uid,
+        )
         .run();
     const startsIn = Math.max(0, s.q_at - now);
     return {
@@ -1462,7 +1870,7 @@ const routes = {
   },
 
   /** Répondre à la question en cours (choice = null si le temps est écoulé). */
-  'POST answer': async (ctx, user, request) => {
+  "POST answer": async (ctx, user, request) => {
     const b = await body(request);
     const app = appOf(b.app);
     const index = Number(b.index);
@@ -1470,12 +1878,13 @@ const routes = {
     const db = ctx.env.DB;
     const day = dayKey();
     const exam = await examOf(ctx, day, app);
-    if (exam.status !== 'ready') throw new HttpError(409, 'Examen indisponible.');
+    if (exam.status !== "ready")
+      throw new HttpError(409, "Examen indisponible.");
     const att = await db
       .prepare(`SELECT * FROM attempts WHERE day=? AND app=? AND uid=?`)
       .bind(day, app, user.uid)
       .first();
-    if (!att) throw new HttpError(409, 'Examen non commencé.');
+    if (!att) throw new HttpError(409, "Examen non commencé.");
     if (att.submitted_at) return { finished: summary(att, exam.questions) };
     const now = Date.now();
     const s = catchUp(att, now);
@@ -1522,7 +1931,16 @@ const routes = {
       .prepare(
         `UPDATE attempts SET cur=?, q_at=?, answers=?, duration=? WHERE day=? AND app=? AND uid=? AND cur=?`,
       )
-      .bind(s.cur, s.q_at, JSON.stringify(s.answers), s.duration, day, app, user.uid, att.cur)
+      .bind(
+        s.cur,
+        s.q_at,
+        JSON.stringify(s.answers),
+        s.duration,
+        day,
+        app,
+        user.uid,
+        att.cur,
+      )
       .run();
     if (upd.meta.changes !== 1) return { late: true, resync: true };
     return {
@@ -1535,13 +1953,15 @@ const routes = {
   },
 
   /** Classement : scope r1 | r2 | r3 | all ; period day | week | month | all. */
-  'GET board': async (ctx, user, request) => {
+  "GET board": async (ctx, user, request) => {
     const p = new URL(request.url).searchParams;
-    const scope = SCOPES.includes(p.get('scope')) ? p.get('scope') : 'all';
-    const period = ['day', 'week', 'month', 'all'].includes(p.get('period'))
-      ? p.get('period')
-      : 'day';
-    const day = /^\d{4}-\d{2}-\d{2}$/.test(p.get('day') ?? '') ? p.get('day') : dayKey();
+    const scope = SCOPES.includes(p.get("scope")) ? p.get("scope") : "all";
+    const period = ["day", "week", "month", "all"].includes(p.get("period"))
+      ? p.get("period")
+      : "day";
+    const day = /^\d{4}-\d{2}-\d{2}$/.test(p.get("day") ?? "")
+      ? p.get("day")
+      : dayKey();
     const [from, to] = periodRange(period, day);
     const rows = await ranking(ctx, scope, from, to);
     const strip = (r) => ({
@@ -1566,33 +1986,48 @@ const routes = {
   },
 
   /** Signaler une question de l'examen du jour (après l'avoir jouée). */
-  'POST report': async (ctx, user, request) => {
+  "POST report": async (ctx, user, request) => {
     const b = await body(request);
     const app = appOf(b.app);
     const idx = Number(b.index);
     const day = dayKey();
-    if (!Number.isInteger(idx) || idx < 0 || idx >= COUNT) throw new HttpError(400, 'Question inconnue.');
-    const att = await ctx.env.DB.prepare(`SELECT cur, submitted_at FROM attempts WHERE day=? AND app=? AND uid=?`)
+    if (!Number.isInteger(idx) || idx < 0 || idx >= COUNT)
+      throw new HttpError(400, "Question inconnue.");
+    const att = await ctx.env.DB.prepare(
+      `SELECT cur, submitted_at FROM attempts WHERE day=? AND app=? AND uid=?`,
+    )
       .bind(day, app, user.uid)
       .first();
     if (!att || (att.submitted_at == null && att.cur <= idx))
-      throw new HttpError(409, 'Tu pourras signaler cette question après y avoir répondu.');
+      throw new HttpError(
+        409,
+        "Tu pourras signaler cette question après y avoir répondu.",
+      );
     await ctx.env.DB.prepare(
       `INSERT OR REPLACE INTO reports (day, app, idx, uid, note, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
     )
-      .bind(day, app, idx, user.uid, String(b.note ?? '').trim().slice(0, 500), Date.now())
+      .bind(
+        day,
+        app,
+        idx,
+        user.uid,
+        String(b.note ?? "")
+          .trim()
+          .slice(0, 500),
+        Date.now(),
+      )
       .run();
     return { ok: true };
   },
 
   /** Équipe : état des branchements du serveur (sans rien modifier). */
-  'GET admin/health': async (ctx, user) => {
+  "GET admin/health": async (ctx, user) => {
     requireEditor(user);
     const out = {
       gemini: keysOf(ctx.env.GEMINI_KEYS ?? ctx.env.GEMINI_KEY).length,
       groq: keysOf(ctx.env.GROQ_KEYS ?? ctx.env.GROQ_KEY).length,
       firebase: false,
-      paymentMode: ctx.env.PAYMENT_MODE || 'beta',
+      paymentMode: ctx.env.PAYMENT_MODE || "beta",
     };
     try {
       await readAccess(ctx.env, user.uid);
@@ -1601,17 +2036,17 @@ const routes = {
       out.firebaseError = e?.message ?? String(e);
       // Forme de la clé (rien de secret) pour comprendre un collage abîmé.
       try {
-        const raw = String(ctx.env.FIREBASE_SA ?? '');
+        const raw = String(ctx.env.FIREBASE_SA ?? "");
         const sa0 = JSON.parse(raw);
-        const k0 = String(sa0.private_key ?? '');
-        const body = k0.replace(/-----[^-]+-----/g, '');
-        const lines = body.split('\n').map((l) => l.length);
+        const k0 = String(sa0.private_key ?? "");
+        const body = k0.replace(/-----[^-]+-----/g, "");
+        const lines = body.split("\n").map((l) => l.length);
         out.rawShape = {
           rawLength: raw.length,
           keyLength: k0.length,
           lines,
           eqAt: [...body.matchAll(/=/g)].map((m) => m.index),
-          bodyLen: body.replace(/[^A-Za-z0-9+/=]/g, '').length,
+          bodyLen: body.replace(/[^A-Za-z0-9+/=]/g, "").length,
           spaces: (k0.match(/ /g) ?? []).length,
           ends: k0.slice(-26),
         };
@@ -1619,8 +2054,8 @@ const routes = {
         out.rawShape = String(err?.message ?? err);
       }
       try {
-        const sa = JSON.parse(ctx.env.FIREBASE_SA ?? '');
-        const k = String(sa.private_key ?? '');
+        const sa = JSON.parse(ctx.env.FIREBASE_SA ?? "");
+        const k = String(sa.private_key ?? "");
         out.keyShape = {
           fields: Object.keys(sa).length,
           type: sa.type,
@@ -1631,10 +2066,23 @@ const routes = {
           bytes: pemBytes(k).length,
           der: (() => {
             const b = pemBytes(k);
-            return { tag: b[0], lenTag: b[1], declared: (b[2] << 8) | b[3], last: b[b.length - 1] };
+            return {
+              tag: b[0],
+              lenTag: b[1],
+              declared: (b[2] << 8) | b[3],
+              last: b[b.length - 1],
+            };
           })(),
-          b64chars: String(k).replace(/-----[^-]+-----/g, '').replace(/[^A-Za-z0-9+/=]/g, '').length,
-          odd: [...new Set(String(k).replace(/-----[^-]+-----/g, '').replace(/[A-Za-z0-9+/=\n]/g, ''))].map((c) => c.charCodeAt(0)),
+          b64chars: String(k)
+            .replace(/-----[^-]+-----/g, "")
+            .replace(/[^A-Za-z0-9+/=]/g, "").length,
+          odd: [
+            ...new Set(
+              String(k)
+                .replace(/-----[^-]+-----/g, "")
+                .replace(/[A-Za-z0-9+/=\n]/g, ""),
+            ),
+          ].map((c) => c.charCodeAt(0)),
         };
       } catch (err) {
         out.keyShape = String(err?.message ?? err);
@@ -1644,18 +2092,37 @@ const routes = {
   },
 
   /** Équipe : examens d'une période (avec les réponses), signalements et participants. */
-  'GET admin/exams': async (ctx, user, request) => {
+  "GET admin/exams": async (ctx, user, request) => {
     requireEditor(user);
     const p = new URL(request.url).searchParams;
-    const app = appOf(p.get('app'));
+    const app = appOf(p.get("app"));
     const today = dayKey();
-    const from = /^\d{4}-\d{2}-\d{2}$/.test(p.get('from') ?? '') ? p.get('from') : addDays(today, -7);
-    const to = /^\d{4}-\d{2}-\d{2}$/.test(p.get('to') ?? '') ? p.get('to') : addDays(today, 14);
+    const from = /^\d{4}-\d{2}-\d{2}$/.test(p.get("from") ?? "")
+      ? p.get("from")
+      : addDays(today, -7);
+    const to = /^\d{4}-\d{2}-\d{2}$/.test(p.get("to") ?? "")
+      ? p.get("to")
+      : addDays(today, 14);
     const db = ctx.env.DB;
     const [exams, counts, reports] = await Promise.all([
-      db.prepare(`SELECT day, status, data, error, source FROM exams WHERE app=? AND day BETWEEN ? AND ?`).bind(app, from, to).all(),
-      db.prepare(`SELECT day, COUNT(*) AS n FROM attempts WHERE app=? AND day BETWEEN ? AND ? GROUP BY day`).bind(app, from, to).all(),
-      db.prepare(`SELECT day, idx, note, created_at FROM reports WHERE app=? AND day BETWEEN ? AND ? ORDER BY created_at DESC`).bind(app, from, to).all(),
+      db
+        .prepare(
+          `SELECT day, status, data, error, source FROM exams WHERE app=? AND day BETWEEN ? AND ?`,
+        )
+        .bind(app, from, to)
+        .all(),
+      db
+        .prepare(
+          `SELECT day, COUNT(*) AS n FROM attempts WHERE app=? AND day BETWEEN ? AND ? GROUP BY day`,
+        )
+        .bind(app, from, to)
+        .all(),
+      db
+        .prepare(
+          `SELECT day, idx, note, created_at FROM reports WHERE app=? AND day BETWEEN ? AND ? ORDER BY created_at DESC`,
+        )
+        .bind(app, from, to)
+        .all(),
     ]);
     const n = Object.fromEntries(counts.results.map((c) => [c.day, c.n]));
     return {
@@ -1663,8 +2130,8 @@ const routes = {
       exams: exams.results.map((e) => ({
         day: e.day,
         status: e.status,
-        source: e.source ?? 'ia',
-        error: e.status === 'failed' ? e.error : undefined,
+        source: e.source ?? "ia",
+        error: e.status === "failed" ? e.error : undefined,
         questions: e.data ? JSON.parse(e.data) : null,
         players: n[e.day] ?? 0,
       })),
@@ -1673,15 +2140,18 @@ const routes = {
   },
 
   /** Équipe : écrire ou remplacer l'examen d'un jour (pas encore commencé par quelqu'un). */
-  'POST admin/exam': async (ctx, user, request) => {
+  "POST admin/exam": async (ctx, user, request) => {
     requireEditor(user);
     const b = await body(request);
     const app = appOf(b.app);
-    const day = String(b.day ?? '');
+    const day = String(b.day ?? "");
     if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || day < dayKey())
-      throw new HttpError(400, 'Choisis aujourd’hui ou un jour à venir.');
+      throw new HttpError(400, "Choisis aujourd’hui ou un jour à venir.");
     if (await attemptsCount(ctx.env.DB, day, app))
-      throw new HttpError(409, 'Des joueurs ont déjà commencé cet examen : on ne peut plus le changer (annule plutôt une question).');
+      throw new HttpError(
+        409,
+        "Des joueurs ont déjà commencé cet examen : on ne peut plus le changer (annule plutôt une question).",
+      );
     const questions = cleanTeamExam(b.questions);
     await ctx.env.DB.prepare(
       `INSERT INTO exams (day, app, status, data, source, created_at) VALUES (?, ?, 'ready', ?, 'equipe', ?)
@@ -1693,59 +2163,81 @@ const routes = {
   },
 
   /** Équipe : rendre un jour à l'IA (supprime l'examen ; l'IA le refait) ou le régénérer. */
-  'POST admin/auto': async (ctx, user, request) => {
+  "POST admin/auto": async (ctx, user, request) => {
     requireEditor(user);
     const b = await body(request);
     const app = appOf(b.app);
-    const day = String(b.day ?? '');
+    const day = String(b.day ?? "");
     if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || day < dayKey())
-      throw new HttpError(400, 'Choisis aujourd’hui ou un jour à venir.');
+      throw new HttpError(400, "Choisis aujourd’hui ou un jour à venir.");
     if (await attemptsCount(ctx.env.DB, day, app))
-      throw new HttpError(409, 'Des joueurs ont déjà commencé cet examen.');
-    await ctx.env.DB.prepare(`DELETE FROM exams WHERE day=? AND app=?`).bind(day, app).run();
+      throw new HttpError(409, "Des joueurs ont déjà commencé cet examen.");
+    await ctx.env.DB.prepare(`DELETE FROM exams WHERE day=? AND app=?`)
+      .bind(day, app)
+      .run();
     await prepareAhead(ctx, day, app);
     return { ok: true };
   },
 
   /** Équipe : annuler une question (points retirés à tous pour cette question). */
-  'POST admin/cancel': async (ctx, user, request) => {
+  "POST admin/cancel": async (ctx, user, request) => {
     requireEditor(user);
     const b = await body(request);
     const app = appOf(b.app);
-    const day = String(b.day ?? '');
+    const day = String(b.day ?? "");
     const idx = Number(b.index);
     const db = ctx.env.DB;
-    const row = await db.prepare(`SELECT data FROM exams WHERE day=? AND app=?`).bind(day, app).first();
-    if (!row?.data) throw new HttpError(404, 'Examen introuvable.');
+    const row = await db
+      .prepare(`SELECT data FROM exams WHERE day=? AND app=?`)
+      .bind(day, app)
+      .first();
+    if (!row?.data) throw new HttpError(404, "Examen introuvable.");
     const questions = JSON.parse(row.data);
-    if (!questions[idx]) throw new HttpError(400, 'Question inconnue.');
+    if (!questions[idx]) throw new HttpError(400, "Question inconnue.");
     if (questions[idx].canceled) return { ok: true };
     questions[idx].canceled = true;
-    const atts = await db.prepare(`SELECT uid, answers FROM attempts WHERE day=? AND app=?`).bind(day, app).all();
-    const stmts = [db.prepare(`UPDATE exams SET data=? WHERE day=? AND app=?`).bind(JSON.stringify(questions), day, app)];
+    const atts = await db
+      .prepare(`SELECT uid, answers FROM attempts WHERE day=? AND app=?`)
+      .bind(day, app)
+      .all();
+    const stmts = [
+      db
+        .prepare(`UPDATE exams SET data=? WHERE day=? AND app=?`)
+        .bind(JSON.stringify(questions), day, app),
+    ];
     for (const a of atts.results) {
-      const answers = JSON.parse(a.answers || '[]');
-      if (answers[idx]) answers[idx] = { ...answers[idx], ok: false, p: 0, canceled: true };
+      const answers = JSON.parse(a.answers || "[]");
+      if (answers[idx])
+        answers[idx] = { ...answers[idx], ok: false, p: 0, canceled: true };
       const correct = answers.filter((x) => x?.ok).length;
       const score = answers.reduce((t, x) => t + (x?.p ?? 0), 0);
       stmts.push(
-        db.prepare(`UPDATE attempts SET answers=?, correct=?, score=? WHERE day=? AND app=? AND uid=?`)
+        db
+          .prepare(
+            `UPDATE attempts SET answers=?, correct=?, score=? WHERE day=? AND app=? AND uid=?`,
+          )
           .bind(JSON.stringify(answers), correct, score, day, app, a.uid),
       );
     }
     // Places déjà gravées pour ce jour : on les refera.
     stmts.push(db.prepare(`DELETE FROM awards WHERE day=?`).bind(day));
     stmts.push(
-      db.prepare(`UPDATE meta SET v=? WHERE k='awarded_through' AND v >= ?`).bind(addDays(day, -1), day),
+      db
+        .prepare(`UPDATE meta SET v=? WHERE k='awarded_through' AND v >= ?`)
+        .bind(addDays(day, -1), day),
     );
     await db.batch(stmts);
-    for (const scope of [app, 'all'])
-      ctx.waitUntil(caches.default.delete(new Request(`https://cache.rhetor/rank/${scope}/${day}/${day}`)));
+    for (const scope of [app, "all"])
+      ctx.waitUntil(
+        caches.default.delete(
+          new Request(`https://cache.rhetor/rank/${scope}/${day}/${day}`),
+        ),
+      );
     return { ok: true, players: atts.results.length };
   },
 
   /** Mes distinctions : 1res places, podiums, top 10, titres, historique. */
-  'GET profile': async (ctx, user) => {
+  "GET profile": async (ctx, user) => {
     const db = ctx.env.DB;
     await finalizeDays(ctx);
     const aw = await db
@@ -1759,7 +2251,12 @@ const routes = {
       SCOPES.map((s) => [s, { firsts: 0, top3: 0, top10: 0, best: null }]),
     );
     for (const r of aw.results)
-      byScope[r.scope] = { firsts: r.firsts, top3: r.top3, top10: r.top10, best: r.best };
+      byScope[r.scope] = {
+        firsts: r.firsts,
+        top3: r.top3,
+        top10: r.top10,
+        best: r.best,
+      };
     const hist = await db
       .prepare(
         `SELECT a.day, a.app, a.score, a.correct, w.rank
@@ -1788,11 +2285,19 @@ const routes = {
     }
     const all = byScope.all;
     const sum = (k) => APPS.reduce((t, a) => t + (byScope[a][k] ?? 0), 0);
-    const combined = { firsts: sum('firsts') + all.firsts, top3: sum('top3') + all.top3, top10: sum('top10') + all.top10 };
+    const combined = {
+      firsts: sum("firsts") + all.firsts,
+      top3: sum("top3") + all.top3,
+      top10: sum("top10") + all.top10,
+    };
     return {
       player: (await playerOf(db, user.uid)) ?? null,
       scopes: byScope,
-      totals: { ...totals, avgCorrect: Math.round((totals?.avgCorrect ?? 0) * 10) / 10, streak },
+      totals: {
+        ...totals,
+        avgCorrect: Math.round((totals?.avgCorrect ?? 0) * 10) / 10,
+        streak,
+      },
       titles: titlesOf(combined, totals?.played ?? 0, streak),
       history: hist.results,
     };
@@ -1801,33 +2306,64 @@ const routes = {
 
 export async function onRequest(ctx) {
   const { request, params } = ctx;
-  if (request.method === 'OPTIONS')
+  if (request.method === "OPTIONS")
     return new Response(null, { status: 204, headers: corsHeaders(request) });
   try {
-    if (!ctx.env.DB) throw new HttpError(503, 'Le concours n’est pas encore installé (base D1).');
-    const path = Array.isArray(params.path) ? params.path.join('/') : String(params.path ?? '');
+    if (!ctx.env.DB)
+      throw new HttpError(
+        503,
+        "Le concours n’est pas encore installé (base D1).",
+      );
+    const path = Array.isArray(params.path)
+      ? params.path.join("/")
+      : String(params.path ?? "");
     const handler = routes[`${request.method} ${path}`];
-    if (!handler && path !== 'push/key' && path !== 'push/tick' && !path.startsWith('ai/'))
-      throw new HttpError(404, 'Introuvable.');
+    if (
+      !handler &&
+      path !== "push/key" &&
+      path !== "push/tick" &&
+      !path.startsWith("ai/")
+    )
+      throw new HttpError(404, "Introuvable.");
     await ensureSchema(ctx.env.DB);
-    if (path === 'push/key')
+    if (path === "push/key")
       return json(request, { key: (await vapidKeys(ctx.env.DB)).pub });
-    if (path === 'push/tick') return json(request, { sent: await pushTick(ctx.env) });
+    if (path === "push/tick")
+      return json(request, { sent: await pushTick(ctx.env) });
     ctx.waitUntil(maybeTick(ctx).catch(() => undefined));
     const user = await authenticate(request);
     // ai/v1[/k/<type>/<coût>]/chat/completions : le type et le coût servent au quota du jour.
     const chat = /^ai\/v1(?:\/k\/(\w+)\/(\d+))?\/chat\/completions$/.exec(path);
-    if (chat && request.method === 'POST') return await aiChat(ctx, user, request, chat[1] ?? 'bg', Number(chat[2] ?? 1));
+    if (chat && request.method === "POST")
+      return await aiChat(
+        ctx,
+        user,
+        request,
+        chat[1] ?? "bg",
+        Number(chat[2] ?? 1),
+      );
     const gem = /^ai\/gemini\/([\w.-]+)$/.exec(path);
-    if (gem && request.method === 'POST') {
+    if (gem && request.method === "POST") {
       const qs = new URL(request.url).searchParams;
-      return await aiGemini(ctx, user, request, gem[1], qs.get('k') ?? 'video', Number(qs.get('c') ?? 1));
+      return await aiGemini(
+        ctx,
+        user,
+        request,
+        gem[1],
+        qs.get("k") ?? "video",
+        Number(qs.get("c") ?? 1),
+      );
     }
-    if (!handler) throw new HttpError(404, 'Introuvable.');
+    if (!handler) throw new HttpError(404, "Introuvable.");
     return json(request, await handler(ctx, user, request));
   } catch (e) {
-    if (e instanceof HttpError) return json(request, { error: e.message, ...(e.extra ?? {}) }, e.status);
-    console.error('contest', e?.message ?? e);
-    return json(request, { error: 'Erreur du serveur. Réessaie dans un instant.' }, 500);
+    if (e instanceof HttpError)
+      return json(request, { error: e.message, ...(e.extra ?? {}) }, e.status);
+    console.error("contest", e?.message ?? e);
+    return json(
+      request,
+      { error: "Erreur du serveur. Réessaie dans un instant." },
+      500,
+    );
   }
 }
