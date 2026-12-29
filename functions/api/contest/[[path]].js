@@ -232,7 +232,8 @@ async function ensureSchema(db) {
       `CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)`,
       `CREATE TABLE IF NOT EXISTS push_subs (endpoint TEXT PRIMARY KEY, uid TEXT NOT NULL, app TEXT NOT NULL, minute INTEGER NOT NULL, last_day TEXT, created_at INTEGER)`,
       `CREATE INDEX IF NOT EXISTS push_minute ON push_subs (minute)`,
-      `CREATE TABLE IF NOT EXISTS ai_usage (uid TEXT NOT NULL, day TEXT NOT NULL, n INTEGER DEFAULT 0, heavy INTEGER DEFAULT 0, PRIMARY KEY (uid, day))`,
+      // Ancienne table remplacée par ai_quota.
+      `DROP TABLE IF EXISTS ai_usage`,
       `CREATE TABLE IF NOT EXISTS trials (uid TEXT PRIMARY KEY, created_at INTEGER)`,
       `CREATE TABLE IF NOT EXISTS promo_codes (code TEXT PRIMARY KEY, days INTEGER NOT NULL, max_uses INTEGER NOT NULL, used INTEGER DEFAULT 0, ends_at INTEGER, active INTEGER DEFAULT 1, note TEXT, created_at INTEGER, created_by TEXT)`,
       `CREATE TABLE IF NOT EXISTS promo_uses (code TEXT NOT NULL, uid TEXT NOT NULL, email TEXT, name TEXT, until INTEGER, at INTEGER, PRIMARY KEY (code, uid))`,
@@ -2196,59 +2197,6 @@ const routes = {
       out.firebase = true;
     } catch (e) {
       out.firebaseError = e?.message ?? String(e);
-      // Forme de la clé (rien de secret) pour comprendre un collage abîmé.
-      try {
-        const raw = String(ctx.env.FIREBASE_SA ?? "");
-        const sa0 = JSON.parse(raw);
-        const k0 = String(sa0.private_key ?? "");
-        const body = k0.replace(/-----[^-]+-----/g, "");
-        const lines = body.split("\n").map((l) => l.length);
-        out.rawShape = {
-          rawLength: raw.length,
-          keyLength: k0.length,
-          lines,
-          eqAt: [...body.matchAll(/=/g)].map((m) => m.index),
-          bodyLen: body.replace(/[^A-Za-z0-9+/=]/g, "").length,
-          spaces: (k0.match(/ /g) ?? []).length,
-          ends: k0.slice(-26),
-        };
-      } catch (err) {
-        out.rawShape = String(err?.message ?? err);
-      }
-      try {
-        const sa = JSON.parse(ctx.env.FIREBASE_SA ?? "");
-        const k = String(sa.private_key ?? "");
-        out.keyShape = {
-          fields: Object.keys(sa).length,
-          type: sa.type,
-          length: k.length,
-          begins: k.slice(0, 27),
-          realNewlines: (k.match(/\n/g) ?? []).length,
-          escapedNewlines: (k.match(/\\n/g) ?? []).length,
-          bytes: pemBytes(k).length,
-          der: (() => {
-            const b = pemBytes(k);
-            return {
-              tag: b[0],
-              lenTag: b[1],
-              declared: (b[2] << 8) | b[3],
-              last: b[b.length - 1],
-            };
-          })(),
-          b64chars: String(k)
-            .replace(/-----[^-]+-----/g, "")
-            .replace(/[^A-Za-z0-9+/=]/g, "").length,
-          odd: [
-            ...new Set(
-              String(k)
-                .replace(/-----[^-]+-----/g, "")
-                .replace(/[A-Za-z0-9+/=\n]/g, ""),
-            ),
-          ].map((c) => c.charCodeAt(0)),
-        };
-      } catch (err) {
-        out.keyShape = String(err?.message ?? err);
-      }
     }
     return out;
   },
