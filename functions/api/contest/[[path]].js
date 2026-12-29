@@ -174,11 +174,13 @@ async function firestoreDoc(token, path) {
 async function isActive(token, user) {
   if (user.verified && OWNERS.includes(user.email)) {
     user.editor = true;
+    user.access = true;
     return true;
   }
   const hit = accessCache.get(user.uid);
   if (hit && hit.until > Date.now()) {
     user.editor = hit.editor;
+    user.access = hit.access;
     return hit.active;
   }
   const [acc, team] = await Promise.all([
@@ -188,9 +190,9 @@ async function isActive(token, user) {
       : null,
   ]);
   const end = acc?.fields?.until?.timestampValue;
-  user.editor =
-    !!team &&
-    team?.fields?.perms?.mapValue?.fields?.series?.booleanValue === true;
+  const perms = team?.fields?.perms?.mapValue?.fields;
+  user.editor = !!team && perms?.series?.booleanValue === true;
+  user.access = !!team && perms?.access?.booleanValue === true;
   const active =
     !!team ||
     (acc?.fields?.active?.booleanValue === true &&
@@ -198,6 +200,7 @@ async function isActive(token, user) {
   accessCache.set(user.uid, {
     active,
     editor: user.editor,
+    access: user.access,
     until: Date.now() + (active ? 30 : 2) * 60_000,
   });
   return active;
@@ -231,6 +234,8 @@ async function ensureSchema(db) {
       `CREATE INDEX IF NOT EXISTS push_minute ON push_subs (minute)`,
       `CREATE TABLE IF NOT EXISTS ai_usage (uid TEXT NOT NULL, day TEXT NOT NULL, n INTEGER DEFAULT 0, heavy INTEGER DEFAULT 0, PRIMARY KEY (uid, day))`,
       `CREATE TABLE IF NOT EXISTS trials (uid TEXT PRIMARY KEY, created_at INTEGER)`,
+      `CREATE TABLE IF NOT EXISTS promo_codes (code TEXT PRIMARY KEY, days INTEGER NOT NULL, max_uses INTEGER NOT NULL, used INTEGER DEFAULT 0, ends_at INTEGER, active INTEGER DEFAULT 1, note TEXT, created_at INTEGER, created_by TEXT)`,
+      `CREATE TABLE IF NOT EXISTS promo_uses (code TEXT NOT NULL, uid TEXT NOT NULL, email TEXT, name TEXT, until INTEGER, at INTEGER, PRIMARY KEY (code, uid))`,
       `CREATE TABLE IF NOT EXISTS payments (id TEXT PRIMARY KEY, uid TEXT NOT NULL, amount INTEGER, mode TEXT, until INTEGER, created_at INTEGER)`,
       `CREATE TABLE IF NOT EXISTS referral_codes (code TEXT PRIMARY KEY, uid TEXT UNIQUE NOT NULL)`,
       `CREATE TABLE IF NOT EXISTS referrals (referee TEXT PRIMARY KEY, referrer TEXT NOT NULL, created_at INTEGER, rewarded INTEGER DEFAULT 0)`,
@@ -469,6 +474,11 @@ function cleanTeamExam(list) {
         .slice(0, 300),
     };
   });
+}
+
+function requireAccessRight(user) {
+  if (!user.access)
+    throw new HttpError(403, "Réservé à l’équipe (droit « accès »).");
 }
 
 function requireEditor(user) {
@@ -1122,6 +1132,21 @@ async function extendAccess(env, uid, days, extra = {}) {
   return until;
 }
 
+/** Code promo saisi : majuscules, lettres, chiffres et tirets seulement. */
+const promoCode = (v) =>
+  String(v ?? "")
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9-]/g, "")
+    .slice(0, 24);
+
+/** Code promo au hasard, sans lettres qui se confondent (O/0, I/1). */
+function randomPromo() {
+  const abc = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  const r = crypto.getRandomValues(new Uint8Array(6));
+  return "RHETOR-" + [...r].map((x) => abc[x % abc.length]).join("");
+}
+
 async function referralCode(db, uid) {
   const row = await db
     .prepare(`SELECT code FROM referral_codes WHERE uid=?`)
@@ -1524,6 +1549,143 @@ const routes = {
       receipt: { id, amount: 0, price: PRICE_FCFA, date: Date.now() },
       referralBonus: rewarded,
     };
+  },
+
+  /** Utiliser un code promo : l'accès est prolongé de la durée du code, sans payer. */
+  "POST promo/redeem": async (ctx, user, request) => {
+    const code = promoCode((await body(request)).code);
+    if (!code) throw new HttpError(400, "Écris ton code promo.");
+    const db = ctx.env.DB;
+    const p = await db
+      .prepare(`SELECT * FROM promo_codes WHERE code=?`)
+      .bind(code)
+      .first();
+    if (!p) throw new HttpError(404, "Ce code promo n’existe pas.");
+    if (!p.active) throw new HttpError(410, "Ce code promo n’est plus actif.");
+    if (p.ends_at && p.ends_at < Date.now())
+      throw new HttpError(410, "Ce code promo a expiré.");
+    if (p.used >= p.max_uses)
+      throw new HttpError(410, "Ce code promo a déjà été utilisé le nombre maximum de fois.");
+    const ins = await db
+      .prepare(
+        `INSERT OR IGNORE INTO promo_uses (code, uid, email, name, at) VALUES (?, ?, ?, ?, ?)`,
+      )
+      .bind(code, user.uid, user.email, user.name, Date.now())
+      .run();
+    if (ins.meta.changes !== 1)
+      throw new HttpError(409, "Tu as déjà utilisé ce code.");
+    const upd = await db
+      .prepare(
+        `UPDATE promo_codes SET used = used + 1 WHERE code=? AND used < max_uses`,
+      )
+      .bind(code)
+      .run();
+    const undo = () =>
+      db
+        .prepare(`DELETE FROM promo_uses WHERE code=? AND uid=?`)
+        .bind(code, user.uid)
+        .run();
+    if (upd.meta.changes !== 1) {
+      await undo();
+      throw new HttpError(410, "Ce code promo vient d’atteindre son maximum.");
+    }
+    try {
+      const until = await extendAccess(ctx.env, user.uid, p.days, {
+        trial: false,
+        promo: code,
+        email: user.email,
+        name: user.name,
+      });
+      await db
+        .prepare(`UPDATE promo_uses SET until=? WHERE code=? AND uid=?`)
+        .bind(until, code, user.uid)
+        .run();
+      return { ok: true, until, days: p.days };
+    } catch (e) {
+      await undo();
+      await db
+        .prepare(`UPDATE promo_codes SET used = used - 1 WHERE code=?`)
+        .bind(code)
+        .run();
+      throw e;
+    }
+  },
+
+  /** Équipe (droit « accès ») : les codes promo et leurs utilisations. */
+  "GET admin/promo": async (ctx, user) => {
+    requireAccessRight(user);
+    const db = ctx.env.DB;
+    const [codes, uses] = await Promise.all([
+      db.prepare(`SELECT * FROM promo_codes ORDER BY created_at DESC LIMIT 300`).all(),
+      db.prepare(`SELECT * FROM promo_uses ORDER BY at DESC LIMIT 1000`).all(),
+    ]);
+    const byCode = new Map();
+    for (const u of uses.results ?? []) {
+      const list = byCode.get(u.code) ?? [];
+      list.push({ email: u.email, name: u.name, at: u.at, until: u.until });
+      byCode.set(u.code, list);
+    }
+    return {
+      codes: (codes.results ?? []).map((c) => ({
+        code: c.code,
+        days: c.days,
+        max: c.max_uses,
+        used: c.used,
+        endsAt: c.ends_at ?? null,
+        active: !!c.active,
+        note: c.note ?? "",
+        createdAt: c.created_at,
+        createdBy: c.created_by ?? "",
+        uses: byCode.get(c.code) ?? [],
+      })),
+    };
+  },
+
+  /** Créer un code promo : durée d'accès offerte, nombre maximum d'utilisations, date de fin. */
+  "POST admin/promo": async (ctx, user, request) => {
+    requireAccessRight(user);
+    const b = await body(request);
+    const code = promoCode(b.code) || randomPromo();
+    if (code.length < 3)
+      throw new HttpError(400, "Le code doit faire au moins 3 caractères.");
+    const days = Math.round(Number(b.days));
+    const max = Math.round(Number(b.max));
+    const endsAt = b.endsAt == null || b.endsAt === "" ? null : Number(b.endsAt);
+    if (!(days >= 1 && days <= 3650))
+      throw new HttpError(400, "Durée d’accès invalide (1 à 3 650 jours).");
+    if (!(max >= 1 && max <= 100000))
+      throw new HttpError(400, "Nombre maximum invalide (1 à 100 000).");
+    if (endsAt !== null && !(endsAt > Date.now()))
+      throw new HttpError(400, "La date de fin doit être dans le futur.");
+    const ins = await ctx.env.DB.prepare(
+      `INSERT OR IGNORE INTO promo_codes (code, days, max_uses, used, ends_at, active, note, created_at, created_by) VALUES (?, ?, ?, 0, ?, 1, ?, ?, ?)`,
+    )
+      .bind(code, days, max, endsAt, String(b.note ?? "").slice(0, 120), Date.now(), user.email)
+      .run();
+    if (ins.meta.changes !== 1)
+      throw new HttpError(409, "Ce code existe déjà : choisis-en un autre.");
+    return { ok: true, code };
+  },
+
+  /** Activer ou désactiver un code promo. */
+  "POST admin/promo/toggle": async (ctx, user, request) => {
+    requireAccessRight(user);
+    const b = await body(request);
+    await ctx.env.DB.prepare(`UPDATE promo_codes SET active=? WHERE code=?`)
+      .bind(b.active ? 1 : 0, promoCode(b.code))
+      .run();
+    return { ok: true };
+  },
+
+  /** Supprimer un code promo (les accès déjà donnés restent). */
+  "POST admin/promo/delete": async (ctx, user, request) => {
+    requireAccessRight(user);
+    const code = promoCode((await body(request)).code);
+    await ctx.env.DB.batch([
+      ctx.env.DB.prepare(`DELETE FROM promo_codes WHERE code=?`).bind(code),
+      ctx.env.DB.prepare(`DELETE FROM promo_uses WHERE code=?`).bind(code),
+    ]);
+    return { ok: true };
   },
 
   /** Mon code de parrainage et mes filleuls. */
