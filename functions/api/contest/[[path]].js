@@ -175,12 +175,14 @@ async function isActive(token, user) {
   if (user.verified && OWNERS.includes(user.email)) {
     user.editor = true;
     user.access = true;
+    user.stats = true;
     return true;
   }
   const hit = accessCache.get(user.uid);
   if (hit && hit.until > Date.now()) {
     user.editor = hit.editor;
     user.access = hit.access;
+    user.stats = hit.stats;
     return hit.active;
   }
   const [acc, team] = await Promise.all([
@@ -193,6 +195,7 @@ async function isActive(token, user) {
   const perms = team?.fields?.perms?.mapValue?.fields;
   user.editor = !!team && perms?.series?.booleanValue === true;
   user.access = !!team && perms?.access?.booleanValue === true;
+  user.stats = !!team && perms?.stats?.booleanValue === true;
   const active =
     !!team ||
     (acc?.fields?.active?.booleanValue === true &&
@@ -201,6 +204,7 @@ async function isActive(token, user) {
     active,
     editor: user.editor,
     access: user.access,
+    stats: user.stats,
     until: Date.now() + (active ? 30 : 2) * 60_000,
   });
   return active;
@@ -246,15 +250,26 @@ async function ensureSchema(db) {
       `CREATE TABLE IF NOT EXISTS daily_sent (day TEXT NOT NULL, app TEXT NOT NULL, cards TEXT NOT NULL, team INTEGER DEFAULT 0, ia INTEGER DEFAULT 0, sent_at INTEGER, PRIMARY KEY (day, app))`,
       `CREATE TABLE IF NOT EXISTS daily_terms (app TEXT NOT NULL, term TEXT NOT NULL, PRIMARY KEY (app, term))`,
       `CREATE TABLE IF NOT EXISTS reports (day TEXT NOT NULL, app TEXT NOT NULL, idx INTEGER NOT NULL, uid TEXT NOT NULL, note TEXT, created_at INTEGER, PRIMARY KEY (day, app, idx, uid))`,
+      `CREATE TABLE IF NOT EXISTS errors (fp TEXT PRIMARY KEY, app TEXT NOT NULL, message TEXT NOT NULL, stack TEXT, page TEXT, ua TEXT, version TEXT, count INTEGER DEFAULT 1, first_at INTEGER, last_at INTEGER, last_email TEXT)`,
+      `CREATE TABLE IF NOT EXISTS feedback (id INTEGER PRIMARY KEY AUTOINCREMENT, app TEXT NOT NULL, uid TEXT, email TEXT, name TEXT, kind TEXT, message TEXT NOT NULL, page TEXT, ua TEXT, version TEXT, at INTEGER, done INTEGER DEFAULT 0)`,
+      `CREATE TABLE IF NOT EXISTS announcements (id INTEGER PRIMARY KEY AUTOINCREMENT, apps TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, url TEXT, banner INTEGER DEFAULT 1, push INTEGER DEFAULT 0, until INTEGER, created_at INTEGER, created_by TEXT, push_total INTEGER DEFAULT 0, push_sent INTEGER DEFAULT 0, push_cursor TEXT DEFAULT '')`,
+      `CREATE TABLE IF NOT EXISTS challenges (code TEXT PRIMARY KEY, app TEXT NOT NULL, uid TEXT NOT NULL, data TEXT NOT NULL, created_at INTEGER)`,
+      `CREATE INDEX IF NOT EXISTS challenges_uid ON challenges (uid, created_at)`,
+      `CREATE TABLE IF NOT EXISTS challenge_plays (code TEXT NOT NULL, uid TEXT NOT NULL, name TEXT, cur INTEGER DEFAULT 0, q_at INTEGER, answers TEXT DEFAULT '[]', correct INTEGER DEFAULT 0, ms INTEGER DEFAULT 0, done_at INTEGER, created_at INTEGER, PRIMARY KEY (code, uid))`,
+      `CREATE INDEX IF NOT EXISTS challenge_plays_uid ON challenge_plays (uid, created_at)`,
     ].map((s) => db.prepare(s)),
   );
-  // Colonne ajoutée après coup : qui a écrit l'examen (ia | equipe).
-  try {
-    await db
-      .prepare(`ALTER TABLE exams ADD COLUMN source TEXT DEFAULT 'ia'`)
-      .run();
-  } catch {
-    /* déjà là */
+  // Colonnes ajoutées après coup : qui a écrit l'examen (ia | equipe) ;
+  // dernière annonce montrée à un appareil abonné aux notifications.
+  for (const sql of [
+    `ALTER TABLE exams ADD COLUMN source TEXT DEFAULT 'ia'`,
+    `ALTER TABLE push_subs ADD COLUMN last_ann INTEGER DEFAULT 0`,
+  ]) {
+    try {
+      await db.prepare(sql).run();
+    } catch {
+      /* déjà là */
+    }
   }
   schemaReady = true;
 }
@@ -475,6 +490,11 @@ function cleanTeamExam(list) {
         .slice(0, 300),
     };
   });
+}
+
+function requireStats(user) {
+  if (!user.stats)
+    throw new HttpError(403, "Réservé à l’équipe (droit « statistiques »).");
 }
 
 function requireAccessRight(user) {
@@ -733,9 +753,80 @@ async function vapidHeader(keys, endpoint) {
   return `vapid t=${unsigned}.${b64url(sig)}, k=${keys.pub}`;
 }
 
-/** Envoie les rappels dont l'heure est arrivée (appelé régulièrement, sans effet en double). */
+/** Notification sans contenu : le service worker demande ensuite quoi afficher (push/next). */
+async function pingSub(db, keys, endpoint) {
+  try {
+    const res = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        TTL: "43200",
+        Urgency: "normal",
+        Authorization: await vapidHeader(keys, endpoint),
+      },
+    });
+    if (res.status === 404 || res.status === 410) {
+      await db
+        .prepare(`DELETE FROM push_subs WHERE endpoint=?`)
+        .bind(endpoint)
+        .run();
+      return "gone";
+    }
+    return res.ok ? "ok" : "failed";
+  } catch {
+    return "failed";
+  }
+}
+
+/** Requêtes sortantes par passage : Cloudflare en limite le nombre par requête. */
+const PUSH_BUDGET = 40;
+
+/**
+ * Passage régulier : d'abord une annonce à tous en cours (par lots), puis les rappels
+ * quotidiens dont l'heure est arrivée. Sans effet en double.
+ */
 async function pushTick(env) {
   const db = env.DB;
+  let budget = PUSH_BUDGET;
+  let sent = 0;
+  const keys = await vapidKeys(db);
+
+  const ann = await db
+    .prepare(
+      `SELECT id, apps, push_cursor FROM announcements WHERE push=1 AND push_cursor <> 'done' ORDER BY id LIMIT 1`,
+    )
+    .first();
+  if (ann) {
+    const apps = String(ann.apps)
+      .split(",")
+      .filter((a) => APPS.includes(a));
+    const marks = apps.map(() => "?").join(",");
+    const rows = apps.length
+      ? await db
+          .prepare(
+            `SELECT endpoint FROM push_subs WHERE app IN (${marks}) AND endpoint > ? ORDER BY endpoint LIMIT ?`,
+          )
+          .bind(...apps, ann.push_cursor ?? "", budget)
+          .all()
+      : { results: [] };
+    let ok = 0;
+    for (const r of rows.results)
+      if ((await pingSub(db, keys, r.endpoint)) === "ok") ok += 1;
+    budget -= rows.results.length;
+    sent += ok;
+    const last = rows.results.at(-1)?.endpoint;
+    await db
+      .prepare(
+        `UPDATE announcements SET push_cursor=?, push_sent=push_sent+? WHERE id=?`,
+      )
+      .bind(
+        rows.results.length < PUSH_BUDGET || !last ? "done" : last,
+        ok,
+        ann.id,
+      )
+      .run();
+  }
+  if (budget <= 0) return sent;
+
   const now = new Date();
   const minute = now.getUTCHours() * 60 + now.getUTCMinutes();
   const today = now.toISOString().slice(0, 10);
@@ -743,39 +834,19 @@ async function pushTick(env) {
   const from = minute - 45;
   const rows = await db
     .prepare(
-      `SELECT endpoint, minute FROM push_subs WHERE (last_day IS NULL OR last_day <> ?)
-         AND ((minute BETWEEN ? AND ?) OR (? < 0 AND minute >= ?)) LIMIT 200`,
+      `SELECT endpoint FROM push_subs WHERE (last_day IS NULL OR last_day <> ?)
+         AND ((minute BETWEEN ? AND ?) OR (? < 0 AND minute >= ?)) LIMIT ?`,
     )
-    .bind(today, Math.max(0, from), minute, from, 1440 + from)
+    .bind(today, Math.max(0, from), minute, from, 1440 + from, budget)
     .all();
-  if (!rows.results.length) return 0;
-  const keys = await vapidKeys(db);
-  let sent = 0;
   for (const r of rows.results) {
-    try {
-      const res = await fetch(r.endpoint, {
-        method: "POST",
-        headers: {
-          TTL: "43200",
-          Urgency: "normal",
-          Authorization: await vapidHeader(keys, r.endpoint),
-        },
-      });
-      if (res.status === 404 || res.status === 410)
-        await db
-          .prepare(`DELETE FROM push_subs WHERE endpoint=?`)
-          .bind(r.endpoint)
-          .run();
-      else {
-        await db
-          .prepare(`UPDATE push_subs SET last_day=? WHERE endpoint=?`)
-          .bind(today, r.endpoint)
-          .run();
-        if (res.ok) sent += 1;
-      }
-    } catch {
-      /* réessayé au prochain passage */
-    }
+    const res = await pingSub(db, keys, r.endpoint);
+    if (res === "gone") continue;
+    await db
+      .prepare(`UPDATE push_subs SET last_day=? WHERE endpoint=?`)
+      .bind(today, r.endpoint)
+      .run();
+    if (res === "ok") sent += 1;
   }
   return sent;
 }
@@ -1457,6 +1528,121 @@ async function playerOf(db, uid) {
   return db.prepare(`SELECT name FROM players WHERE uid=?`).bind(uid).first();
 }
 
+// ─── Erreurs, messages, annonces ────────────────────────────────────────────
+
+const clip = (v, n) => String(v ?? "").slice(0, n);
+
+async function sha1Hex(text) {
+  const d = await crypto.subtle.digest("SHA-1", new TextEncoder().encode(text));
+  return [...new Uint8Array(d)]
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+const annOf = (r) => ({
+  id: r.id,
+  apps: String(r.apps).split(","),
+  title: r.title,
+  body: r.body,
+  url: r.url || "",
+  banner: !!r.banner,
+  push: !!r.push,
+  until: r.until ?? null,
+  createdAt: r.created_at,
+  createdBy: r.created_by ?? "",
+  pushTotal: r.push_total ?? 0,
+  pushSent: r.push_sent ?? 0,
+  pushDone: r.push_cursor === "done",
+});
+
+/** Le service worker demande quoi afficher : une annonce pas encore vue, sinon le rappel. */
+async function pushNext(ctx, qs) {
+  const db = ctx.env.DB;
+  const endpoint = String(qs.get("endpoint") ?? "");
+  if (!endpoint) return {};
+  const sub = await db
+    .prepare(`SELECT app, last_ann FROM push_subs WHERE endpoint=?`)
+    .bind(endpoint)
+    .first();
+  if (!sub) return {};
+  const r = await db
+    .prepare(
+      `SELECT * FROM announcements WHERE push=1 AND id > ? AND (',' || apps || ',') LIKE ? AND created_at > ? AND (until IS NULL OR until > ?) ORDER BY id LIMIT 1`,
+    )
+    .bind(
+      sub.last_ann ?? 0,
+      `%,${sub.app},%`,
+      Date.now() - 3 * 86_400_000,
+      Date.now(),
+    )
+    .first();
+  if (!r) return {};
+  await db
+    .prepare(`UPDATE push_subs SET last_ann=? WHERE endpoint=?`)
+    .bind(r.id, endpoint)
+    .run();
+  return { title: r.title, body: r.body, url: r.url || "/" };
+}
+
+// ─── Défis entre amis ───────────────────────────────────────────────────────
+
+const CHALLENGE_TIME = 20_000;
+const CHALLENGE_DAYS = 30;
+
+function randomCode() {
+  const abc = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  const r = crypto.getRandomValues(new Uint8Array(6));
+  return [...r].map((x) => abc[x % abc.length]).join("");
+}
+
+function cleanChallenge(list) {
+  if (!Array.isArray(list) || list.length < 5 || list.length > 15)
+    throw new HttpError(400, "Un défi compte de 5 à 15 questions.");
+  return list.map((q) => {
+    const options = Array.isArray(q?.options)
+      ? q.options.map((o) => clip(o, 400))
+      : [];
+    const answer = Number(q?.answer);
+    if (
+      options.length !== 4 ||
+      options.some((o) => !o.trim()) ||
+      !(answer >= 0 && answer < 4)
+    )
+      throw new HttpError(400, "Question de défi invalide.");
+    const blank =
+      q?.blank && typeof q.blank === "object"
+        ? { before: clip(q.blank.before, 400), after: clip(q.blank.after, 400) }
+        : null;
+    return {
+      ask: clip(q?.ask, 120),
+      prompt: clip(q?.prompt, 600),
+      blank,
+      options,
+      answer,
+    };
+  });
+}
+
+async function challengeOf(db, code) {
+  const row = await db
+    .prepare(`SELECT * FROM challenges WHERE code=?`)
+    .bind(
+      String(code ?? "")
+        .toUpperCase()
+        .replace(/[^A-Z0-9]/g, ""),
+    )
+    .first();
+  if (!row) throw new HttpError(404, "Ce défi n’existe pas ou a expiré.");
+  if (row.created_at < Date.now() - CHALLENGE_DAYS * 86_400_000)
+    throw new HttpError(410, "Ce défi a expiré.");
+  return { ...row, questions: JSON.parse(row.data) };
+}
+
+async function displayName(db, user) {
+  const p = await playerOf(db, user.uid);
+  return p?.name ?? (String(user.name ?? "").split(" ")[0] || "Joueur");
+}
+
 const routes = {
   /** Rappel quotidien : abonner cet appareil (heure locale convertie en minute UTC). */
   "POST push/subscribe": async (ctx, user, request) => {
@@ -1566,7 +1752,10 @@ const routes = {
     if (p.ends_at && p.ends_at < Date.now())
       throw new HttpError(410, "Ce code promo a expiré.");
     if (p.used >= p.max_uses)
-      throw new HttpError(410, "Ce code promo a déjà été utilisé le nombre maximum de fois.");
+      throw new HttpError(
+        410,
+        "Ce code promo a déjà été utilisé le nombre maximum de fois.",
+      );
     const ins = await db
       .prepare(
         `INSERT OR IGNORE INTO promo_uses (code, uid, email, name, at) VALUES (?, ?, ?, ?, ?)`,
@@ -1617,7 +1806,9 @@ const routes = {
     requireAccessRight(user);
     const db = ctx.env.DB;
     const [codes, uses] = await Promise.all([
-      db.prepare(`SELECT * FROM promo_codes ORDER BY created_at DESC LIMIT 300`).all(),
+      db
+        .prepare(`SELECT * FROM promo_codes ORDER BY created_at DESC LIMIT 300`)
+        .all(),
       db.prepare(`SELECT * FROM promo_uses ORDER BY at DESC LIMIT 1000`).all(),
     ]);
     const byCode = new Map();
@@ -1651,7 +1842,8 @@ const routes = {
       throw new HttpError(400, "Le code doit faire au moins 3 caractères.");
     const days = Math.round(Number(b.days));
     const max = Math.round(Number(b.max));
-    const endsAt = b.endsAt == null || b.endsAt === "" ? null : Number(b.endsAt);
+    const endsAt =
+      b.endsAt == null || b.endsAt === "" ? null : Number(b.endsAt);
     if (!(days >= 1 && days <= 3650))
       throw new HttpError(400, "Durée d’accès invalide (1 à 3 650 jours).");
     if (!(max >= 1 && max <= 100000))
@@ -1661,7 +1853,15 @@ const routes = {
     const ins = await ctx.env.DB.prepare(
       `INSERT OR IGNORE INTO promo_codes (code, days, max_uses, used, ends_at, active, note, created_at, created_by) VALUES (?, ?, ?, 0, ?, 1, ?, ?, ?)`,
     )
-      .bind(code, days, max, endsAt, String(b.note ?? "").slice(0, 120), Date.now(), user.email)
+      .bind(
+        code,
+        days,
+        max,
+        endsAt,
+        String(b.note ?? "").slice(0, 120),
+        Date.now(),
+        user.email,
+      )
       .run();
     if (ins.meta.changes !== 1)
       throw new HttpError(409, "Ce code existe déjà : choisis-en un autre.");
@@ -1687,6 +1887,413 @@ const routes = {
       ctx.env.DB.prepare(`DELETE FROM promo_uses WHERE code=?`).bind(code),
     ]);
     return { ok: true };
+  },
+
+  /** Erreur d'une app (dédoublonnée : même message au même endroit = un compteur). */
+  "POST errors/report": async (ctx, user, request) => {
+    const b = await body(request);
+    const app = appOf(b.app);
+    const message = clip(b.message, 500).trim();
+    if (!message) return { ok: true };
+    const stack = clip(b.stack, 3000);
+    const where = stack.split("\n").find((l) => /\.(js|ts)/.test(l)) ?? "";
+    const fp = await sha1Hex(
+      `${app}|${message.replace(/\d+/g, "#")}|${where.replace(/[?#].*$/, "").replace(/:\d+:\d+/g, "")}`,
+    );
+    const now = Date.now();
+    await ctx.env.DB.prepare(
+      `INSERT INTO errors (fp, app, message, stack, page, ua, version, count, first_at, last_at, last_email) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+       ON CONFLICT(fp) DO UPDATE SET count = count + 1, last_at = excluded.last_at, page = excluded.page, ua = excluded.ua, version = excluded.version, last_email = COALESCE(excluded.last_email, last_email)`,
+    )
+      .bind(
+        fp,
+        app,
+        message,
+        stack,
+        clip(b.page, 200),
+        clip(b.ua, 300),
+        clip(b.version, 80),
+        now,
+        now,
+        user?.email ?? null,
+      )
+      .run();
+    return { ok: true };
+  },
+
+  "GET admin/errors": async (ctx, user) => {
+    requireStats(user);
+    const rows = await ctx.env.DB.prepare(
+      `SELECT * FROM errors ORDER BY last_at DESC LIMIT 200`,
+    ).all();
+    return {
+      errors: (rows.results ?? []).map((r) => ({
+        fp: r.fp,
+        app: r.app,
+        message: r.message,
+        stack: r.stack ?? "",
+        page: r.page ?? "",
+        ua: r.ua ?? "",
+        version: r.version ?? "",
+        count: r.count,
+        firstAt: r.first_at,
+        lastAt: r.last_at,
+        lastEmail: r.last_email ?? "",
+      })),
+    };
+  },
+
+  /** Effacer une erreur corrigée (ou toutes). */
+  "POST admin/errors/clear": async (ctx, user, request) => {
+    requireStats(user);
+    const fp = String((await body(request)).fp ?? "");
+    if (fp === "*") await ctx.env.DB.prepare(`DELETE FROM errors`).run();
+    else
+      await ctx.env.DB.prepare(`DELETE FROM errors WHERE fp=?`).bind(fp).run();
+    return { ok: true };
+  },
+
+  /** Aide / signaler un problème / proposer une idée. */
+  "POST feedback": async (ctx, user, request) => {
+    const b = await body(request);
+    const app = appOf(b.app);
+    const message = clip(b.message, 3000).trim();
+    if (message.length < 3) throw new HttpError(400, "Écris ton message.");
+    const kind = ["probleme", "idee", "question"].includes(b.kind)
+      ? b.kind
+      : "probleme";
+    const recent = await ctx.env.DB.prepare(
+      `SELECT COUNT(*) AS n FROM feedback WHERE uid=? AND at > ?`,
+    )
+      .bind(user.uid, Date.now() - 86_400_000)
+      .first();
+    if ((recent?.n ?? 0) >= 10)
+      throw new HttpError(
+        429,
+        "Tu as déjà envoyé beaucoup de messages aujourd’hui. Réessaie demain.",
+      );
+    await ctx.env.DB.prepare(
+      `INSERT INTO feedback (app, uid, email, name, kind, message, page, ua, version, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+      .bind(
+        app,
+        user.uid,
+        user.email,
+        user.name ?? "",
+        kind,
+        message,
+        clip(b.page, 200),
+        clip(b.ua, 300),
+        clip(b.version, 80),
+        Date.now(),
+      )
+      .run();
+    return { ok: true };
+  },
+
+  "GET admin/feedback": async (ctx, user) => {
+    requireStats(user);
+    const rows = await ctx.env.DB.prepare(
+      `SELECT * FROM feedback ORDER BY done, at DESC LIMIT 300`,
+    ).all();
+    return {
+      messages: (rows.results ?? []).map((r) => ({
+        id: r.id,
+        app: r.app,
+        email: r.email ?? "",
+        name: r.name ?? "",
+        kind: r.kind,
+        message: r.message,
+        page: r.page ?? "",
+        ua: r.ua ?? "",
+        version: r.version ?? "",
+        at: r.at,
+        done: !!r.done,
+      })),
+    };
+  },
+
+  "POST admin/feedback/done": async (ctx, user, request) => {
+    requireStats(user);
+    const b = await body(request);
+    await ctx.env.DB.prepare(`UPDATE feedback SET done=? WHERE id=?`)
+      .bind(b.done ? 1 : 0, Number(b.id))
+      .run();
+    return { ok: true };
+  },
+
+  /** Annonces en cours pour cette app (bandeau dans l'app). */
+  "GET announce": async (ctx, user, request) => {
+    const app = appOf(new URL(request.url).searchParams.get("app"));
+    const rows = await ctx.env.DB.prepare(
+      `SELECT * FROM announcements WHERE banner=1 AND (',' || apps || ',') LIKE ? AND (until IS NULL OR until > ?) ORDER BY id DESC LIMIT 3`,
+    )
+      .bind(`%,${app},%`, Date.now())
+      .all();
+    return {
+      items: (rows.results ?? []).map((r) => ({
+        id: r.id,
+        title: r.title,
+        body: r.body,
+        url: r.url || "",
+      })),
+    };
+  },
+
+  "GET admin/announce": async (ctx, user) => {
+    requireEditor(user);
+    const rows = await ctx.env.DB.prepare(
+      `SELECT * FROM announcements ORDER BY id DESC LIMIT 50`,
+    ).all();
+    return { items: (rows.results ?? []).map(annOf) };
+  },
+
+  /** Envoyer un message à tous : bandeau dans l'app et/ou notification sur le téléphone. */
+  "POST admin/announce": async (ctx, user, request) => {
+    requireEditor(user);
+    const b = await body(request);
+    const apps = (Array.isArray(b.apps) ? b.apps : []).filter((a) =>
+      APPS.includes(a),
+    );
+    const title = clip(b.title, 80).trim();
+    const text = clip(b.body, 500).trim();
+    const url = clip(b.url, 200).trim();
+    const days = Math.round(Number(b.days ?? 7));
+    if (!apps.length) throw new HttpError(400, "Choisis au moins une app.");
+    if (!title || !text)
+      throw new HttpError(400, "Écris un titre et un message.");
+    if (url && !/^\/[\w\-/?=&#%.]*$/.test(url))
+      throw new HttpError(
+        400,
+        "Le lien doit être une page de l’app, par exemple /concours.",
+      );
+    if (!b.banner && !b.push)
+      throw new HttpError(400, "Choisis bandeau, notification ou les deux.");
+    if (!(days >= 1 && days <= 60))
+      throw new HttpError(400, "Durée invalide (1 à 60 jours).");
+    const marks = apps.map(() => "?").join(",");
+    const total = b.push
+      ? ((
+          await ctx.env.DB.prepare(
+            `SELECT COUNT(*) AS n FROM push_subs WHERE app IN (${marks})`,
+          )
+            .bind(...apps)
+            .first()
+        )?.n ?? 0)
+      : 0;
+    const now = Date.now();
+    await ctx.env.DB.prepare(
+      `INSERT INTO announcements (apps, title, body, url, banner, push, until, created_at, created_by, push_total, push_cursor) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+      .bind(
+        apps.join(","),
+        title,
+        text,
+        url,
+        b.banner ? 1 : 0,
+        b.push ? 1 : 0,
+        now + days * 86_400_000,
+        now,
+        user.email,
+        total,
+        b.push ? "" : "done",
+      )
+      .run();
+    if (b.push) ctx.waitUntil(pushTick(ctx.env).catch(() => 0));
+    return { ok: true, pushTotal: total };
+  },
+
+  /** Arrêter une annonce : le bandeau disparaît et les notifications restantes ne partent pas. */
+  "POST admin/announce/stop": async (ctx, user, request) => {
+    requireEditor(user);
+    const id = Number((await body(request)).id);
+    await ctx.env.DB.prepare(
+      `UPDATE announcements SET until=?, push_cursor='done' WHERE id=?`,
+    )
+      .bind(Date.now(), id)
+      .run();
+    return { ok: true };
+  },
+
+  /** Créer un défi : les questions viennent de l'app (cartes du joueur ou cartes Rhetor). */
+  "POST challenge/create": async (ctx, user, request) => {
+    const b = await body(request);
+    const app = appOf(b.app);
+    const questions = cleanChallenge(b.questions);
+    const db = ctx.env.DB;
+    const recent = await db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM challenges WHERE uid=? AND created_at > ?`,
+      )
+      .bind(user.uid, Date.now() - 86_400_000)
+      .first();
+    if ((recent?.n ?? 0) >= 20)
+      throw new HttpError(
+        429,
+        "Tu as déjà créé 20 défis aujourd’hui. Réessaie demain.",
+      );
+    for (let i = 0; i < 5; i++) {
+      const code = randomCode();
+      const ins = await db
+        .prepare(
+          `INSERT OR IGNORE INTO challenges (code, app, uid, data, created_at) VALUES (?, ?, ?, ?, ?)`,
+        )
+        .bind(code, app, user.uid, JSON.stringify(questions), Date.now())
+        .run();
+      if (ins.meta.changes === 1) return { code };
+    }
+    throw new HttpError(500, "Création du défi impossible. Réessaie.");
+  },
+
+  /** Un défi : questions (sans les réponses), ma partie et le classement. */
+  "GET challenge": async (ctx, user, request) => {
+    const db = ctx.env.DB;
+    const c = await challengeOf(
+      db,
+      new URL(request.url).searchParams.get("code"),
+    );
+    const [by, plays] = await Promise.all([
+      displayName(db, { uid: c.uid, name: "" }),
+      db
+        .prepare(
+          `SELECT * FROM challenge_plays WHERE code=? ORDER BY (done_at IS NULL), correct DESC, ms ASC LIMIT 100`,
+        )
+        .bind(c.code)
+        .all(),
+    ]);
+    const mine = (plays.results ?? []).find((p) => p.uid === user.uid);
+    const answers = mine ? JSON.parse(mine.answers) : [];
+    return {
+      code: c.code,
+      app: c.app,
+      by,
+      mineCreated: c.uid === user.uid,
+      createdAt: c.created_at,
+      expiresAt: c.created_at + CHALLENGE_DAYS * 86_400_000,
+      timeMs: CHALLENGE_TIME,
+      questions: c.questions.map((q, i) => ({
+        ask: q.ask,
+        prompt: q.prompt,
+        blank: q.blank,
+        options: q.options,
+        // La bonne réponse n'est donnée qu'une fois la question jouée.
+        ...(i < answers.length ? { answer: q.answer } : {}),
+      })),
+      me: mine
+        ? {
+            cur: mine.cur,
+            answers,
+            correct: mine.correct,
+            ms: mine.ms,
+            done: !!mine.done_at,
+          }
+        : null,
+      board: (plays.results ?? [])
+        .filter((p) => p.done_at)
+        .map((p) => ({
+          name: p.name,
+          correct: p.correct,
+          ms: p.ms,
+          me: p.uid === user.uid,
+        })),
+    };
+  },
+
+  /** Commencer (ou reprendre) un défi : le chrono de la question en cours part du serveur. */
+  "POST challenge/start": async (ctx, user, request) => {
+    const db = ctx.env.DB;
+    const c = await challengeOf(db, (await body(request)).code);
+    const now = Date.now();
+    await db
+      .prepare(
+        `INSERT INTO challenge_plays (code, uid, name, cur, q_at, created_at) VALUES (?, ?, ?, 0, ?, ?)
+         ON CONFLICT(code, uid) DO UPDATE SET q_at = CASE WHEN done_at IS NULL THEN ? ELSE q_at END`,
+      )
+      .bind(c.code, user.uid, await displayName(db, user), now, now, now)
+      .run();
+    return { ok: true };
+  },
+
+  /** Répondre à la question en cours (au-delà du temps, la réponse compte fausse). */
+  "POST challenge/answer": async (ctx, user, request) => {
+    const db = ctx.env.DB;
+    const b = await body(request);
+    const c = await challengeOf(db, b.code);
+    const play = await db
+      .prepare(`SELECT * FROM challenge_plays WHERE code=? AND uid=?`)
+      .bind(c.code, user.uid)
+      .first();
+    if (!play) throw new HttpError(409, "Commence d’abord le défi.");
+    if (play.done_at) throw new HttpError(409, "Tu as déjà joué ce défi.");
+    const idx = Number(b.idx);
+    if (idx !== play.cur)
+      throw new HttpError(409, "Cette question a déjà été jouée.");
+    const q = c.questions[idx];
+    const now = Date.now();
+    const spent = Math.min(
+      CHALLENGE_TIME,
+      Math.max(0, now - (play.q_at ?? now)),
+    );
+    const choice = Number(b.choice);
+    const late = now - (play.q_at ?? now) > CHALLENGE_TIME + 2500;
+    const ok = !late && choice === q.answer;
+    const answers = [
+      ...JSON.parse(play.answers),
+      late || !(choice >= 0 && choice < 4) ? -1 : choice,
+    ];
+    const done = answers.length >= c.questions.length;
+    await db
+      .prepare(
+        `UPDATE challenge_plays SET cur=?, q_at=?, answers=?, correct=correct+?, ms=ms+?, done_at=? WHERE code=? AND uid=?`,
+      )
+      .bind(
+        idx + 1,
+        now,
+        JSON.stringify(answers),
+        ok ? 1 : 0,
+        spent,
+        done ? now : null,
+        c.code,
+        user.uid,
+      )
+      .run();
+    return { correct: ok, answer: q.answer, late, done };
+  },
+
+  /** Mes défis récents : créés et joués. */
+  "GET challenge/mine": async (ctx, user) => {
+    const db = ctx.env.DB;
+    const since = Date.now() - CHALLENGE_DAYS * 86_400_000;
+    const [made, played] = await Promise.all([
+      db
+        .prepare(
+          `SELECT c.code, c.app, c.created_at, (SELECT COUNT(*) FROM challenge_plays p WHERE p.code=c.code AND p.done_at IS NOT NULL) AS players
+           FROM challenges c WHERE c.uid=? AND c.created_at > ? ORDER BY c.created_at DESC LIMIT 20`,
+        )
+        .bind(user.uid, since)
+        .all(),
+      db
+        .prepare(
+          `SELECT p.code, c.app, p.correct, p.done_at FROM challenge_plays p JOIN challenges c ON c.code=p.code
+           WHERE p.uid=? AND c.uid <> ? AND c.created_at > ? ORDER BY p.created_at DESC LIMIT 20`,
+        )
+        .bind(user.uid, user.uid, since)
+        .all(),
+    ]);
+    return {
+      made: (made.results ?? []).map((r) => ({
+        code: r.code,
+        app: r.app,
+        createdAt: r.created_at,
+        players: r.players,
+      })),
+      played: (played.results ?? []).map((r) => ({
+        code: r.code,
+        app: r.app,
+        correct: r.correct,
+        done: !!r.done_at,
+      })),
+    };
   },
 
   /** Mon code de parrainage et mes filleuls. */
@@ -2432,6 +3039,7 @@ export async function onRequest(ctx) {
       !handler &&
       path !== "push/key" &&
       path !== "push/tick" &&
+      path !== "push/next" &&
       !path.startsWith("ai/")
     )
       throw new HttpError(404, "Introuvable.");
@@ -2440,8 +3048,17 @@ export async function onRequest(ctx) {
       return json(request, { key: (await vapidKeys(ctx.env.DB)).pub });
     if (path === "push/tick")
       return json(request, { sent: await pushTick(ctx.env) });
+    if (path === "push/next")
+      return json(
+        request,
+        await pushNext(ctx, new URL(request.url).searchParams),
+      );
     ctx.waitUntil(maybeTick(ctx).catch(() => undefined));
-    const user = await authenticate(request);
+    // Une erreur peut arriver avant la connexion : le signalement reste possible.
+    const user =
+      path === "errors/report"
+        ? await authenticate(request).catch(() => null)
+        : await authenticate(request);
     // ai/v1[/k/<type>/<coût>]/chat/completions : le type et le coût servent au quota du jour.
     const chat = /^ai\/v1(?:\/k\/(\w+)\/(\d+))?\/chat\/completions$/.exec(path);
     if (chat && request.method === "POST")
